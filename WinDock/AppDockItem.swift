@@ -28,7 +28,9 @@ struct AppDockItem: View {
     var body: some View {
         VStack(spacing: 0) {
             iconSection
+            // Fixed-height slot, so the icon sits in the same place whatever the indicator shows.
             runningIndicator
+                .frame(height: 6)
             if showLabels {
                 appLabel
             }
@@ -91,40 +93,16 @@ struct AppDockItem: View {
     
     // MARK: - View Components
     
+    /// Quiet macOS-style plate: only on hover or drag, and inset so it never touches the bar's edges.
     private var backgroundStyle: some View {
-        let fillColor: Color = {
-            if isDragging {
-                return Color.blue.opacity(0.4)
-            } else if app.isActive {
-                return Color.blue.opacity(0.2)
-            } else if isHovering {
-                return Color.white.opacity(0.15)
-            } else {
-                return Color.clear
-            }
-        }()
-
-        return AnyView(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(fillColor)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(
-                            app.isActive ? Color.blue.opacity(0.3) :
-                            isHovering ? Color.white.opacity(0.2) : Color.clear,
-                            lineWidth: 1
-                        )
-                )
-                .shadow(
-                    color: app.isActive ? Color.blue.opacity(0.2) : Color.clear,
-                    radius: app.isActive ? 4 : 0,
-                    x: 0, y: 1
-                )
-                .animation(.easeOut(duration: 0.1), value: app.isActive)
-                .animation(.easeOut(duration: 0.08), value: isHovering)
-        )
+        let opacity: Double = isDragging ? 0.18 : isHovering ? 0.10 : 0
+        return RoundedRectangle(cornerRadius: 7, style: .continuous)
+            .fill(Color.primary.opacity(opacity))
+            .padding(.vertical, 3)
+            .padding(.horizontal, 2)
+            .animation(.easeOut(duration: 0.08), value: isHovering)
     }
-    
+
     private var iconSection: some View {
         ZStack {
             // App icon with brightness effect
@@ -253,29 +231,30 @@ struct AppDockItem: View {
         }
     }
     
+    /// Quiet pill: a short pill under the active app, a dot for apps with windows, a hollow dot
+    /// for apps running with no windows (closed to the background), nothing when not running.
+    /// Menu bar / background apps (no Dock presence) count as not running.
     @ViewBuilder
     private var runningIndicator: some View {
-        // Windows 11-style indicator: a dot for running apps that springs into a wide pill
-        // when the app becomes active. One capsule so the transition animates its width.
-        if app.isActive || app.hasWindows {
-            Capsule()
-                .fill(app.isActive ? Color.blue : Color.white.opacity(0.9))
-                .frame(
-                    width: app.isActive ? iconSize * 0.6 : 4,
-                    height: app.isActive ? 3 : 4
-                )
-                .overlay(
-                    Capsule()
-                        .stroke(Color.black.opacity(app.isActive ? 0 : 0.2), lineWidth: 0.5)
-                )
-                .padding(.top, 2)
-                .animation(
-                    reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.7),
-                    value: app.isActive
-                )
+        let running = app.runningApplication?.activationPolicy == .regular
+        ZStack {
+            if app.isActive {
+                Capsule()
+                    .fill(Color.primary.opacity(0.9))
+                    .frame(width: 14, height: 4)
+            } else if running && app.hasWindows {
+                Circle()
+                    .fill(Color.primary.opacity(0.55))
+                    .frame(width: 4, height: 4)
+            } else if running {
+                Circle()
+                    .stroke(Color.primary.opacity(0.5), lineWidth: 1)
+                    .frame(width: 4, height: 4)
+            }
         }
+        .animation(reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.75), value: app.isActive)
     }
-    
+
     private var appLabel: some View {
         Text(app.name)
             .font(.system(size: 9))
