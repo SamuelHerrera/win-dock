@@ -156,7 +156,7 @@ class DockWindow: NSPanel {
         
         trackingArea = NSTrackingArea(
             rect: .zero,
-            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -166,8 +166,16 @@ class DockWindow: NSPanel {
         }
     }
     
+    // The taskbar is a non-activating panel, so AppKit never resets the cursor over it and
+    // a window's resize cursor (its edge sits right above the taskbar) would stay showing.
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        NSCursor.arrow.set()
+    }
+
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
+        NSCursor.arrow.set()
         hideTimer?.invalidate()
         if autoHide {
             NSAnimationContext.runAnimationGroup { context in

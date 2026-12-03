@@ -42,12 +42,11 @@ struct TaskViewButton: View {
     }
     
     private func openMissionControl() {
-        let script = """
-        tell application "System Events"
-            key code 126 using {control down}
-        end tell
-        """
-        executeAppleScript(script)
+        // Opening the Mission Control app needs no Automation/keystroke permission.
+        let url = URL(fileURLWithPath: "/System/Applications/Mission Control.app")
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            if let error { AppLogger.shared.error("Failed to open Mission Control: \(error)") }
+        }
     }
     
     private func executeAppleScript(_ script: String) {

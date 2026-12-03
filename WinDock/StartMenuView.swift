@@ -297,7 +297,10 @@ struct StartMenuView: View {
     }
     
     private func openTerminal() {
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") {
+        // Use the terminal chosen in Settings, falling back to Apple's Terminal.
+        let chosen = UserDefaults.standard.string(forKey: "defaultTerminal") ?? "com.apple.Terminal"
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: chosen)
+            ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") {
             NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
         }
         dismiss()

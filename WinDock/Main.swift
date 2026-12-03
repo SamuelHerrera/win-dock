@@ -345,6 +345,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     
    
     private func setupStatusBarItem() {
+        if let existing = statusBarItem {
+            NSStatusBar.system.removeStatusItem(existing)
+            statusBarItem = nil
+        }
+        // Settings stay reachable from the taskbar's own right-click menu when this is off.
+        guard UserDefaults.standard.object(forKey: "showMenuBarIcon") as? Bool ?? true else { return }
         statusBarItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
         // Try to create status button
@@ -560,6 +566,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         let currentDockSize = UserDefaults.standard.string(forKey: "dockSize") ?? "medium"
         let currentPaddingVertical = UserDefaults.standard.double(forKey: "paddingVertical")
         let currentPaddingHorizontal = UserDefaults.standard.double(forKey: "paddingHorizontal")
+        let currentShowMenuBarIcon = UserDefaults.standard.object(forKey: "showMenuBarIcon") as? Bool ?? true
+        if currentShowMenuBarIcon != (statusBarItem != nil) {
+            DispatchQueue.main.async { self.setupStatusBarItem() }
+        }
         
         if dockPosition != lastDockPosition || 
            currentDockSize != lastDockSize ||

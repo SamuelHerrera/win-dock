@@ -64,13 +64,16 @@ struct SearchButton: View {
     }
     
     private func openSpotlight() {
-        if let spotlightURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Spotlight") {
-            NSWorkspace.shared.open(spotlightURL)
-        } else {
-            // Fallback to AppleScript if direct launch fails
-            let script = "tell application \"System Events\" to keystroke space using {command down}"
-            executeAppleScript(script)
-        }
+        // Press ⌘Space directly. This uses the Accessibility permission WinDock already has,
+        // instead of System Events keystrokes, which macOS blocks without extra approval.
+        let source = CGEventSource(stateID: .hidSystemState)
+        let spaceKey: CGKeyCode = 49
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: spaceKey, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: spaceKey, keyDown: false) else { return }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
     }
     
     private func openRaycast() {

@@ -487,6 +487,7 @@ struct GeneralSettingsTab: View {
 struct AppearanceSettingsTab: View {
     @AppStorage("combineTaskbarButtons") private var combineTaskbarButtons = true
     @AppStorage("showWindowPreviews") private var showWindowPreviews = false
+    @AppStorage("showMenuBarIcon") private var showMenuBarIcon = true
     @AppStorage("useSmallTaskbarButtons") private var useSmallTaskbarButtons = false
     @AppStorage("taskbarTransparency") private var taskbarTransparency = 0.95
     @AppStorage("showLabels") private var showLabels = false
@@ -547,6 +548,7 @@ struct AppearanceSettingsTab: View {
         Section("Taskbar Appearance") {
             Toggle("Combine taskbar buttons", isOn: $combineTaskbarButtons)
             Toggle("Show window previews on hover", isOn: $showWindowPreviews)
+            Toggle("Show WinDock icon in the menu bar", isOn: $showMenuBarIcon)
             Toggle("Use small taskbar buttons", isOn: $useSmallTaskbarButtons)
             Toggle("Show labels", isOn: $showLabels)
             
@@ -681,7 +683,8 @@ struct AppsSettingsTab: View {
                 Text("Terminal").tag("com.apple.Terminal")
                 Text("iTerm").tag("com.googlecode.iterm2")
                 Text("Warp").tag("dev.warp.Warp")
-                Text("Kitty").tag("com.kittty.Kitty")
+                Text("Ghostty").tag("com.mitchellh.ghostty")
+                Text("Kitty").tag("net.kovidgoyal.kitty")
             }
         }
     }
