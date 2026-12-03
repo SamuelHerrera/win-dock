@@ -176,55 +176,50 @@ struct AppDockItem: View {
         .frame(width: iconFrame + size * 0.3, height: iconFrame + size * 0.3, alignment: .bottomTrailing)
     }
 
+    /// Badge height follows the icon, so it stays small on the compact taskbar.
+    private var badgeHeight: CGFloat { max(9, iconFrame * 0.42) }
+
     @ViewBuilder
     private var notificationBadge: some View {
         if app.notificationCount < 0 {
             // A badge without a number (e.g. Slack's unread dot): a plain red dot.
+            let size = max(6, iconFrame * 0.3)
             VStack {
                 HStack {
                     Spacer()
                     Circle()
                         .fill(Color.red)
-                        .frame(width: 9, height: 9)
-                        .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
-                        .offset(x: 2, y: 1)
+                        .frame(width: size, height: size)
+                        .overlay(Circle().stroke(Color.white, lineWidth: 1))
+                        .offset(x: size * 0.3, y: -size * 0.3)
                 }
                 Spacer()
             }
+            .frame(width: iconFrame, height: iconFrame)
         } else {
             numberBadge
         }
     }
 
     private var numberBadge: some View {
-        VStack {
+        let height = badgeHeight
+        let text = app.notificationCount > 99 ? "99+" : "\(app.notificationCount)"
+        return VStack {
             HStack {
                 Spacer()
-                ZStack {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(
-                            width: app.notificationCount > 9 ? 18 : 16,
-                            height: app.notificationCount > 9 ? 18 : 16
-                        )
-                        .overlay(
-                            Circle().stroke(Color.white, lineWidth: 1.5)
-                        )
-                    
-                    Text(app.notificationCount > 99 ? "99+" : "\(app.notificationCount)")
-                        .font(.system(
-                            size: app.notificationCount > 9 ? 7 : 8,
-                            weight: .bold,
-                            design: .rounded
-                        ))
-                        .foregroundColor(.white)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.5)
-                }
-                .offset(x: 4, y: 4)
+                Text(text)
+                    .font(.system(size: height * 0.68, weight: .bold, design: .rounded))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                    .padding(.horizontal, text.count > 1 ? height * 0.25 : 0)
+                    .frame(minWidth: height, minHeight: height, maxHeight: height)
+                    .background(Capsule().fill(Color.red))
+                    .overlay(Capsule().stroke(Color.white, lineWidth: 1))
+                    .offset(x: height * 0.4, y: -height * 0.3)
             }
             Spacer()
         }
+        .frame(width: iconFrame, height: iconFrame)
     }
     
     private var windowCountBadge: some View {
