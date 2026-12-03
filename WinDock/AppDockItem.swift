@@ -7,6 +7,8 @@ struct AppDockItem: View {
     let appManager: AppManager
 
     @AppStorage("showLabels") private var showLabels = false
+    @AppStorage("dockSize") private var dockSize: DockSize = .medium
+    @AppStorage("showWindowPreviews") private var showWindowPreviews = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovering = false
     @State private var isDragging = false
@@ -20,7 +22,7 @@ struct AppDockItem: View {
     }
     
     private var totalHeight: CGFloat {
-        showLabels ? 78 : 54
+        showLabels ? 78 : dockSize.barHeight
     }
 
     var body: some View {
@@ -31,7 +33,7 @@ struct AppDockItem: View {
                 appLabel
             }
         }
-        .frame(width: 54, height: totalHeight)
+        .frame(width: dockSize.isCompact ? 44 : 54, height: totalHeight)
         .background(backgroundStyle)
         .scaleEffect(reduceMotion ? 1.0 : isDragging ? 1.05 : isHovering ? 1.02 : 1.0)
         .opacity(isDragging ? 0.8 : 1.0)
@@ -139,6 +141,11 @@ struct AppDockItem: View {
             if app.hasNotifications && app.notificationCount > 0 {
                 notificationBadge
             }
+
+            // Chrome profile picture (bottom-right)
+            if let profile = app.profile {
+                profileBadge(profile)
+            }
             
             // Window count badge (bottom-right) - only show if more than 1 window
             // if app.windowCount > 1 {
@@ -147,6 +154,28 @@ struct AppDockItem: View {
         }
     }
     
+    private func profileBadge(_ profile: ChromeProfile) -> some View {
+        let size = max(12, iconFrame * 0.5)
+        return Group {
+            if let image = profile.image {
+                Image(nsImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fill)
+            } else {
+                ZStack {
+                    Circle().fill(Color.gray)
+                    Text(profile.initial)
+                        .font(.system(size: size * 0.6, weight: .semibold))
+                        .foregroundColor(.white)
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .overlay(Circle().stroke(Color.black.opacity(0.5), lineWidth: 1))
+        .frame(width: iconFrame + size * 0.3, height: iconFrame + size * 0.3, alignment: .bottomTrailing)
+    }
+
     private var notificationBadge: some View {
         VStack {
             HStack {
@@ -269,7 +298,7 @@ struct AppDockItem: View {
     }
 
     private var toolTip: String {
-        var tooltip = app.name
+        var tooltip = app.profile.map { "\(app.name) – \($0.name)" } ?? app.name
         if app.isRunning {
             if app.windowCount > 0 {
                 tooltip += " (\(app.windowCount) window\(app.windowCount == 1 ? "" : "s"))"
@@ -315,7 +344,7 @@ struct AppDockItem: View {
                 previewDebounceTask = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(350))
 
-                    guard !Task.isCancelled, isHovering else { return }
+                    guard !Task.isCancelled, isHovering, showWindowPreviews else { return }
 
                     showWindowPreview = true
                 }
@@ -394,10 +423,26 @@ struct AppDockItem: View {
             return
         }
 
-        // If app has multiple windows, show preview
+        // A Chrome profile item: bring up that profile's windows, cycling while it's in front.
+        if app.profile != nil {
+            if app.isActive || (appManager.wasFrontmostBeforeDockClick(app) && app.windowCount > 1) {
+                appManager.focusNextWindow(of: app)
+            } else {
+                appManager.focusWindow(windowID: app.windows[0].windowID, app: app)
+            }
+            return
+        }
+
+        // If app has multiple windows, show preview (or cycle windows when previews are off)
         if app.windowCount > 1 {
             AppLogger.shared.info("AppDockItem handleTap for \(app.name), windowCount > 1")
-            showWindowPreview = true
+            if showWindowPreviews {
+                showWindowPreview = true
+            } else if appManager.wasFrontmostBeforeDockClick(app) {
+                appManager.focusNextWindow(of: app)
+            } else {
+                appManager.activateApp(app)
+            }
             return
         }
 
@@ -430,7 +475,7 @@ struct AppDockItem: View {
             forTypeIdentifier: "public.plain-text", 
             visibility: .all
         ) { completion in
-            let data = self.app.bundleIdentifier.data(using: .utf8) ?? Data()
+            let data = self.app.id.data(using: .utf8) ?? Data()
             completion(data, nil)
             return nil
         }
@@ -441,7 +486,7 @@ struct AppDockItem: View {
             visibility: .all
         ) { completion in
             let appInfo = [
-                "bundleIdentifier": self.app.bundleIdentifier,
+                "bundleIdentifier": self.app.id,
                 "name": self.app.name,
                 "url": self.app.url?.absoluteString ?? ""
             ]

@@ -157,7 +157,8 @@ struct WindowPreview {
 }
 
 struct DockApp: Identifiable, Hashable {
-    var id: String { bundleIdentifier }
+    /// One item per app, or per Chrome profile when Chrome is split by profile.
+    var id: String { profile.map { "\(bundleIdentifier)#\($0.directory)" } ?? bundleIdentifier }
     let bundleIdentifier: String
     let name: String
     let icon: NSImage?
@@ -169,6 +170,8 @@ struct DockApp: Identifiable, Hashable {
     var hasNotifications: Bool = false
     /// Extra processes sharing this bundle id (e.g. a Playwright Chrome with its own --user-data-dir).
     var additionalProcesses: [NSRunningApplication] = []
+    /// Set when this item stands for one Chrome profile's windows.
+    var profile: ChromeProfile? = nil
 
     var processes: [NSRunningApplication] {
         (runningApplication.map { [$0] } ?? []) + additionalProcesses
@@ -179,7 +182,23 @@ struct DockApp: Identifiable, Hashable {
     }
 
     var isActive: Bool {
-        return processes.contains { $0.isActive }
+        guard processes.contains(where: { $0.isActive }) else { return false }
+        guard profile != nil else { return true }
+        // A profile item is active only when the front window belongs to it.
+        guard let front = DockApp.frontWindowID(of: processes.map { $0.processIdentifier }) else { return false }
+        return windows.contains { $0.windowID == front }
+    }
+
+    /// The frontmost normal window owned by any of `pids`, from the on-screen window list.
+    static func frontWindowID(of pids: [pid_t]) -> CGWindowID? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
+        for info in list {
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid),
+                  (info[kCGWindowLayer as String] as? Int ?? -1) == 0,
+                  let number = info[kCGWindowNumber as String] as? Int else { continue }
+            return CGWindowID(number)
+        }
+        return nil
     }
 
     var hasWindows: Bool { 
@@ -210,11 +229,11 @@ struct DockApp: Identifiable, Hashable {
     }
     
     func hash(into hasher: inout Hasher) {
-        hasher.combine(bundleIdentifier)
+        hasher.combine(id)
     }
     
     static func == (lhs: DockApp, rhs: DockApp) -> Bool {
-        lhs.bundleIdentifier == rhs.bundleIdentifier
+        lhs.id == rhs.id
     }
 }
 
@@ -508,19 +527,19 @@ class AppManager: ObservableObject {
             let badges = await self.badgeService.getBadges()
 
             // Use concurrent processing for heavy operations
-            await withTaskGroup(of: DockApp?.self) { group in
+            await withTaskGroup(of: [DockApp].self) { group in
                 for (bundleId, processes) in AppManager.groupedByBundleID(runningApps, bundleID: { $0.bundleIdentifier }) {
                     processedBundleIds.insert(bundleId)
 
                     group.addTask { [weak self] in
-                        await self?.createDockApp(for: processes, bundleId: bundleId, badgeCount: badges[bundleId] ?? 0)
+                        guard let app = await self?.createDockApp(for: processes, bundleId: bundleId, badgeCount: badges[bundleId] ?? 0) else { return [] }
+                        // Chrome with several profiles open becomes one item per profile.
+                        return ChromeProfileService.shared.split(app)
                     }
                 }
                 
-                for await dockApp in group {
-                    if let app = dockApp {
-                        newDockApps.append(app)
-                    }
+                for await apps in group {
+                    newDockApps.append(contentsOf: apps)
                 }
             }
 
@@ -626,8 +645,8 @@ class AppManager: ObservableObject {
         
         if !order.isEmpty {
             apps.sort { lhs, rhs in
-                let lidx = order.firstIndex(of: lhs.bundleIdentifier) ?? Int.max
-                let ridx = order.firstIndex(of: rhs.bundleIdentifier) ?? Int.max
+                let lidx = order.firstIndex(of: lhs.id) ?? order.firstIndex(of: lhs.bundleIdentifier) ?? Int.max
+                let ridx = order.firstIndex(of: rhs.id) ?? order.firstIndex(of: rhs.bundleIdentifier) ?? Int.max
                 if lidx != ridx {
                     return lidx < ridx
                 }
@@ -637,7 +656,7 @@ class AppManager: ObservableObject {
                 } else if !lhs.isPinned && rhs.isPinned {
                     return false
                 } else {
-                    return lhs.name < rhs.name
+                    return (lhs.name, lhs.id) < (rhs.name, rhs.id)
                 }
             }
         } else {
@@ -648,7 +667,7 @@ class AppManager: ObservableObject {
                 } else if !lhs.isPinned && rhs.isPinned {
                     return false
                 } else {
-                    return lhs.name < rhs.name
+                    return (lhs.name, lhs.id) < (rhs.name, rhs.id)
                 }
             }
         }
@@ -667,7 +686,7 @@ class AppManager: ObservableObject {
     }
 
     func saveDockAppOrder() {
-        let order = dockApps.map { $0.bundleIdentifier }
+        let order = dockApps.map { $0.id }
         UserDefaults.standard.set(order, forKey: dockAppOrderKey)
         dockAppOrder = order
     }
@@ -744,8 +763,8 @@ class AppManager: ObservableObject {
     }
     
     func reorderApp(withBundleId sourceBundleId: String, toPosition targetApp: DockApp) {
-        guard let sourceIndex = dockApps.firstIndex(where: { $0.bundleIdentifier == sourceBundleId }),
-              let targetIndex = dockApps.firstIndex(where: { $0.bundleIdentifier == targetApp.bundleIdentifier }),
+        guard let sourceIndex = dockApps.firstIndex(where: { $0.id == sourceBundleId }),
+              let targetIndex = dockApps.firstIndex(where: { $0.id == targetApp.id }),
               sourceIndex != targetIndex else { return }
         
         moveApp(from: sourceIndex, to: targetIndex)
@@ -1021,6 +1040,19 @@ class AppManager: ObservableObject {
     func quitApp(_ app: DockApp) {
         app.processes.forEach { $0.terminate() }
     }
+
+    func forceQuitApp(_ app: DockApp) {
+        AppLogger.shared.info("Force quitting \(app.name)")
+        app.processes.forEach { $0.forceTerminate() }
+    }
+
+    /// Brings this item's next window to the front (cycles through the item's own windows).
+    func focusNextWindow(of app: DockApp) {
+        guard !app.windows.isEmpty else { activateApp(app); return }
+        let front = DockApp.frontWindowID(of: app.processes.map { $0.processIdentifier })
+        let index = app.windows.firstIndex { $0.windowID == front }.map { ($0 + 1) % app.windows.count } ?? 0
+        focusWindow(windowID: app.windows[index].windowID, app: app)
+    }
     
     func showAllWindows(for app: DockApp) {
         if let runningApp = app.runningApplication {
@@ -1050,6 +1082,10 @@ class AppManager: ObservableObject {
     }
     
     func launchNewInstance(_ app: DockApp) {
+        if let profile = app.profile {
+            ChromeProfileService.shared.openNewWindow(appURL: app.url, profile: profile)
+            return
+        }
         if let appURL = app.url ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: app.bundleIdentifier) {
             let configuration = NSWorkspace.OpenConfiguration()
             configuration.createsNewApplicationInstance = true

@@ -486,6 +486,7 @@ struct GeneralSettingsTab: View {
 
 struct AppearanceSettingsTab: View {
     @AppStorage("combineTaskbarButtons") private var combineTaskbarButtons = true
+    @AppStorage("showWindowPreviews") private var showWindowPreviews = false
     @AppStorage("useSmallTaskbarButtons") private var useSmallTaskbarButtons = false
     @AppStorage("taskbarTransparency") private var taskbarTransparency = 0.95
     @AppStorage("showLabels") private var showLabels = false
@@ -545,6 +546,7 @@ struct AppearanceSettingsTab: View {
     private var taskbarAppearanceSection: some View {
         Section("Taskbar Appearance") {
             Toggle("Combine taskbar buttons", isOn: $combineTaskbarButtons)
+            Toggle("Show window previews on hover", isOn: $showWindowPreviews)
             Toggle("Use small taskbar buttons", isOn: $useSmallTaskbarButtons)
             Toggle("Show labels", isOn: $showLabels)
             
@@ -1227,12 +1229,14 @@ enum SearchAppChoice: String, CaseIterable {
 
 
 enum DockSize: String, CaseIterable {
+    case compact = "compact"
     case small = "small"
     case medium = "medium"
     case large = "large"
     
     var displayName: String {
         switch self {
+        case .compact: return "Compact"
         case .small: return "Small"
         case .medium: return "Medium"
         case .large: return "Large"
@@ -1241,6 +1245,7 @@ enum DockSize: String, CaseIterable {
     
     var height: CGFloat {
         switch self {
+        case .compact: return 36
         case .small: return 48
         case .medium: return 56
         case .large: return 64
@@ -1250,11 +1255,18 @@ enum DockSize: String, CaseIterable {
     
     var iconSize: CGFloat {
         switch self {
+        case .compact: return 34
         case .small: return 40
         case .medium: return 48
         case .large: return 56
         }
     }
+
+    /// Height of the taskbar content. The original layout is a fixed 54pt; only sizes
+    /// shorter than that (compact, small) shrink it so nothing is clipped.
+    var barHeight: CGFloat { min(54, height) }
+
+    var isCompact: Bool { self == .compact }
 }
 
 struct BackupSettingsTab: View {

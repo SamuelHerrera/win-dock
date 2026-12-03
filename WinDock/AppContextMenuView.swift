@@ -16,16 +16,8 @@ struct AppContextMenuView: View {
     @ViewBuilder
     private var menuContent: some View {
         if app.isRunning {
-            Button("Open New Window") {
+            Button(app.profile.map { "New Window (\($0.name))" } ?? "Open New Window") {
                 appManager.launchNewInstance(app)
-            }
-            
-            if app.windowCount > 1 {
-                Button("Show Window Previews") {
-                    // This would need to be handled by the parent view
-                    // For now, just show all windows
-                    appManager.showAllWindows(for: app)
-                }
             }
             
             Button("Show All Windows") {
@@ -50,8 +42,11 @@ struct AppContextMenuView: View {
             Button("Hide Others") {
                 appManager.hideOtherApps(except: app)
             }
-            Button("Quit") {
+            Button(app.profile == nil ? "Quit" : "Quit \(app.name) (all profiles)") {
                 appManager.quitApp(app)
+            }
+            Button("Force Quit") {
+                appManager.forceQuitApp(app)
             }
         } else {
             Button("Open") {

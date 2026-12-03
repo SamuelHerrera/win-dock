@@ -3,6 +3,7 @@ import AppKit
 
 struct TaskViewButton: View {
     @State private var isHovered = false
+    @AppStorage("dockSize") private var dockSize: DockSize = .medium
     @State private var isPressed = false
     
     var body: some View {
@@ -10,7 +11,7 @@ struct TaskViewButton: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 8)
                     .fill(isHovered ? Color.blue.opacity(0.12) : Color.clear)
-                    .frame(width: 48, height: 38)
+                    .frame(width: dockSize.isCompact ? 40 : 48, height: dockSize.isCompact ? 28 : 38)
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
                             .stroke(
@@ -20,7 +21,7 @@ struct TaskViewButton: View {
                     )
                 
                 Image(systemName: "square.grid.3x3")
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: dockSize.isCompact ? 13 : 16, weight: .medium))
                     .foregroundColor(.primary)
                     .brightness(isHovered ? 0.1 : 0.0)
             }

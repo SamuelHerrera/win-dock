@@ -3,6 +3,7 @@ import AppKit
 
 struct SearchButton: View {
     @State private var isHovered = false
+    @AppStorage("dockSize") private var dockSize: DockSize = .medium
     @State private var isPressed = false
     @AppStorage("searchAppChoice") private var searchAppChoice: SearchAppChoice = .spotlight
     
@@ -11,7 +12,7 @@ struct SearchButton: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 8)
                     .fill(backgroundFill)
-                    .frame(width: 48, height: 38)
+                    .frame(width: dockSize.isCompact ? 40 : 48, height: dockSize.isCompact ? 28 : 38)
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
                             .stroke(
@@ -21,7 +22,7 @@ struct SearchButton: View {
                     )
                 
                 Image(systemName: "magnifyingglass")
-                    .font(.system(size: 16, weight: .medium))
+                    .font(.system(size: dockSize.isCompact ? 13 : 16, weight: .medium))
                     .foregroundColor(.primary)
                     .brightness(isHovered ? 0.1 : 0.0)
             }

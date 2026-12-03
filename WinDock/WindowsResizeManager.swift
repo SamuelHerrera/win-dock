@@ -23,6 +23,10 @@ class WindowsResizeManager: ObservableObject {
     private var dockAreas: [NSScreen: CGRect] = [:]
     private var dockPosition: DockPosition = .bottom
     private var monitoringTimer: Timer?
+    /// Global mouse-up / key-up monitor: windows are usually maximised or resized by a click
+    /// (title-bar double-click, green button, drag) or a shortcut, so check right after one.
+    private var eventMonitor: Any?
+    private var pendingEventCheck: DispatchWorkItem?
     /// Frames we tried to move a window away from, with the attempt count. After
     /// `maxAdjustmentAttempts` the app is assumed to snap it back, so we stop retrying.
     private var rejectedAdjustments: [CGWindowID: (frame: CGRect, attempts: Int)] = [:]
@@ -64,6 +68,9 @@ class WindowsResizeManager: ObservableObject {
         isRunning = false
         monitoringTimer?.invalidate()
         monitoringTimer = nil
+        if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
+        eventMonitor = nil
+        pendingEventCheck?.cancel()
         AppLogger.shared.info("WindowsResizeManager stopped.")
     }
 
@@ -97,9 +104,15 @@ class WindowsResizeManager: ObservableObject {
         }
     }
 
+    /// Screens that show the taskbar: all of them, or only the main (menu bar) screen.
+    private static func taskbarScreens() -> [NSScreen] {
+        let showOnAll = UserDefaults.standard.object(forKey: "showOnAllSpaces") as? Bool ?? true
+        return showOnAll ? NSScreen.screens : Array(NSScreen.screens.prefix(1))
+    }
+
     private func refreshDockAreasIfChanged() {
         let positionRaw = UserDefaults.standard.string(forKey: "dockPosition") ?? "bottom"
-        let newAreas = Dictionary(uniqueKeysWithValues: NSScreen.screens.map {
+        let newAreas = Dictionary(uniqueKeysWithValues: Self.taskbarScreens().map {
             ($0, dockFrame(for: DockPosition(rawValue: positionRaw) ?? .bottom, screen: $0))
         })
         guard newAreas != dockAreas else { return }
@@ -137,7 +150,7 @@ class WindowsResizeManager: ObservableObject {
 
         dockAreas.removeAll()
         rejectedAdjustments.removeAll()
-        for (index, screen) in NSScreen.screens.enumerated() {
+        for (index, screen) in Self.taskbarScreens().enumerated() {
             let dockArea = dockFrame(for: dockPosition, screen: screen)
             dockAreas[screen] = dockArea
             AppLogger.shared.info("Screen \(index): \(screen.frame), Dock area: \(dockArea)")
@@ -166,6 +179,26 @@ class WindowsResizeManager: ObservableObject {
         monitoringTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             self?.resizeAndMoveWindowsIfNeeded()
         }
+
+        if eventMonitor == nil {
+            eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp, .keyUp]) { [weak self] _ in
+                self?.scheduleEventCheck()
+            }
+        }
+    }
+
+    /// Check twice shortly after a click or key press: once when a zoom has usually
+    /// finished, and again in case the app animated the resize.
+    private func scheduleEventCheck() {
+        pendingEventCheck?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.resizeAndMoveWindowsIfNeeded()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                self?.resizeAndMoveWindowsIfNeeded()
+            }
+        }
+        pendingEventCheck = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
     }
     
     /// Checks if window resizing should be disabled based on dock hiding or fullscreen state

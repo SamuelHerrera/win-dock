@@ -4,6 +4,7 @@ import AppKit
 struct StartButton: View {
     @State private var showStartMenu = false
     @State private var isHovered = false
+    @AppStorage("dockSize") private var dockSize: DockSize = .medium
     @State private var isPressed = false
     
     var body: some View {
@@ -11,7 +12,7 @@ struct StartButton: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 8)
                     .fill(backgroundFill)
-                    .frame(width: 48, height: 38)
+                    .frame(width: dockSize.isCompact ? 40 : 48, height: dockSize.isCompact ? 28 : 38)
                     .overlay(
                         RoundedRectangle(cornerRadius: 8)
                             .stroke(
@@ -27,7 +28,7 @@ struct StartButton: View {
                     )
                 
                 Image(systemName: "apple.logo")
-                    .font(.system(size: 17, weight: .medium))
+                    .font(.system(size: dockSize.isCompact ? 13 : 17, weight: .medium))
                     .foregroundColor(.primary)
                     .brightness(isHovered ? 0.1 : 0.0)
             }

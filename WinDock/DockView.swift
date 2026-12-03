@@ -46,7 +46,7 @@ struct DockView: View {
             RoundedRectangle(cornerRadius: dockPosition == .bottom || dockPosition == .top ? 0 : 12)
                 .fill(backgroundMaterial)
                 .opacity(reduceTransparency ? 1.0 : taskbarTransparency)
-                .frame(width: geometry.size.width, height: 54)
+                .frame(width: geometry.size.width, height: dockSize.barHeight)
                 .overlay(
                     RoundedRectangle(cornerRadius: dockPosition == .bottom || dockPosition == .top ? 0 : 12)
                         .fill(
@@ -127,7 +127,7 @@ struct DockView: View {
                 SystemTrayView()
                     .padding(.trailing, 8)
             }
-            .frame(width: geometry.size.width, height: 54)
+            .frame(width: geometry.size.width, height: dockSize.barHeight)
         }
     }
     
@@ -311,7 +311,7 @@ struct DockDropDelegate: DropDelegate {
     private func processDrop(bundleIdentifier: String) {
         DispatchQueue.main.async {
             let currentApps = self.appManager.dockApps
-            guard let draggedApp = currentApps.first(where: { $0.bundleIdentifier == bundleIdentifier }) else {
+            guard let draggedApp = currentApps.first(where: { $0.id == bundleIdentifier }) else {
                 AppLogger.shared.error("Could not find dragged app with bundle identifier: \(bundleIdentifier)")
                 AppLogger.shared.info("Available apps: \(currentApps.map { $0.bundleIdentifier })")
                 return
