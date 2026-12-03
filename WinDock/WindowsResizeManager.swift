@@ -323,9 +323,11 @@ class WindowsResizeManager: ObservableObject {
                 let bottomBoundaryCG = mainScreenHeight - screen.visibleFrame.minY
 
                 if dockPosition == .bottom || dockPosition == .top {
+                    // No margin: a window touching the taskbar edge doesn't intersect it, and a
+                    // margin here showed up as a gap under the menu bar on maximised windows.
                     let availableHeight: CGFloat = dockPosition == .bottom
-                        ? dockAreaCG.minY - menuBarCGBottom - margin
-                        : bottomBoundaryCG - dockAreaCG.maxY - margin
+                        ? dockAreaCG.minY - menuBarCGBottom
+                        : bottomBoundaryCG - dockAreaCG.maxY
                     if newFrame.height > availableHeight {
                         newFrame.size.height = max(1, availableHeight)
                         resized = true
@@ -342,9 +344,11 @@ class WindowsResizeManager: ObservableObject {
                 // doesn't reject the position and snap the window back (causing an infinite loop).
                 switch dockPosition {
                 case .bottom:
-                    newFrame.origin.y = max(menuBarCGBottom, dockAreaCG.minY - newFrame.height)
+                    // Keep the top edge where it is (a maximised window stays under the menu bar);
+                    // move up only as far as needed to clear the taskbar.
+                    newFrame.origin.y = max(menuBarCGBottom, min(windowFrame.minY, dockAreaCG.minY - newFrame.height))
                 case .top:
-                    newFrame.origin.y = dockAreaCG.maxY + margin
+                    newFrame.origin.y = dockAreaCG.maxY
                 case .left:
                     newFrame.origin.x = dockAreaCG.maxX + margin
                 case .right:
@@ -366,6 +370,16 @@ class WindowsResizeManager: ObservableObject {
                     if let sizeValue = AXValue.from(value: newFrame.size, type: .cgSize),
                        AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeValue) == .success {
                         AppLogger.shared.info("Successfully resized window for \(app.localizedName ?? "Unknown")")
+                        // Apps may round the size (e.g. terminals to whole rows): place by the real one.
+                        var sizeRef: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(axWindow, kAXSizeAttribute as CFString, &sizeRef) == .success,
+                           let sizeRef {
+                            var actual = CGSize.zero
+                            AXValueGetValue(sizeRef as! AXValue, .cgSize, &actual)
+                            if actual.height > 0, dockPosition == .bottom {
+                                newFrame.origin.y = max(menuBarCGBottom, min(windowFrame.minY, dockAreaCG.minY - actual.height))
+                            }
+                        }
                     } else {
                         AppLogger.shared.error("Failed to resize window for \(app.localizedName ?? "Unknown")")
                     }
