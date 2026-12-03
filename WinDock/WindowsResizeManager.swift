@@ -30,6 +30,11 @@ class WindowsResizeManager: ObservableObject {
     /// Frames we tried to move a window away from, with the attempt count. After
     /// `maxAdjustmentAttempts` the app is assumed to snap it back, so we stop retrying.
     private var rejectedAdjustments: [CGWindowID: (frame: CGRect, attempts: Int)] = [:]
+    /// Last frame seen per window. A window whose size is unchanged since then was only
+    /// moved (the user dragged it), so it is left where the user put it, even over the taskbar.
+    private var lastSeenFrames: [CGWindowID: CGRect] = [:]
+    /// Set when the taskbar area changes, so every window is re-checked once regardless of history.
+    private var forceNextCheck = true
     private static let maxAdjustmentAttempts = 3
     private static let minimumWindowSize = CGSize(width: 100, height: 50)
     
@@ -150,6 +155,7 @@ class WindowsResizeManager: ObservableObject {
 
         dockAreas.removeAll()
         rejectedAdjustments.removeAll()
+        forceNextCheck = true
         for (index, screen) in Self.taskbarScreens().enumerated() {
             let dockArea = dockFrame(for: dockPosition, screen: screen)
             dockAreas[screen] = dockArea
@@ -249,6 +255,19 @@ class WindowsResizeManager: ObservableObject {
         guard !filteredWindows.isEmpty else { return }
         pruneRejectedAdjustments(liveWindowFrames: windowFrames(in: windowList))
 
+        let force = forceNextCheck
+        forceNextCheck = false
+        let previousFrames = lastSeenFrames
+        for window in filteredWindows {
+            let id = window.windowInfo[kCGWindowNumber as String] as? CGWindowID ?? 0
+            lastSeenFrames[id] = window.windowFrame
+        }
+        // Windows on other Spaces are not on screen, so keep their history; only trim when it grows.
+        if lastSeenFrames.count > 500 {
+            let live = Set(filteredWindows.compactMap { $0.windowInfo[kCGWindowNumber as String] as? CGWindowID })
+            lastSeenFrames = lastSeenFrames.filter { live.contains($0.key) }
+        }
+
         // dockAreas come from dockFrame() which uses NSScreen.visibleFrame — AppKit coords
         // (origin at bottom-left of main screen, Y increases upward).
         // CGWindowListCopyWindowInfo returns bounds in CG/Quartz coords
@@ -280,10 +299,18 @@ class WindowsResizeManager: ObservableObject {
                     height: screen.frame.height
                 )
 
-                guard screenFrameCG.intersects(windowFrame) && windowFrame.intersects(dockAreaCG),
-                      let app = Self.adjustableApp(pid: filteredWindow.pid) else {
+                guard screenFrameCG.intersects(windowFrame) && windowFrame.intersects(dockAreaCG) else {
                     continue
                 }
+                // Partly below the screen's bottom edge: the user dragged it there on purpose.
+                if windowFrame.maxY > screenFrameCG.maxY + 1 { continue }
+                // Same size as last time: only moved by the user, not maximised/resized/tiled.
+                if !force, let previous = previousFrames[windowID],
+                   abs(previous.width - windowFrame.width) < 1,
+                   abs(previous.height - windowFrame.height) < 1 {
+                    continue
+                }
+                guard let app = Self.adjustableApp(pid: filteredWindow.pid) else { continue }
 
                 var newFrame = windowFrame
                 let margin: CGFloat = 4
