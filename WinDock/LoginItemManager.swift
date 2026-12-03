@@ -26,6 +26,29 @@ class LoginItemManager: ObservableObject {
                 }
             }
             AppLogger.shared.info("Launch at login enabled by default on first launch")
+        } else {
+            reRegisterIfAppMoved()
+        }
+    }
+
+    /// The login item remembers the app's location. When WinDock runs from a new place
+    /// (e.g. moved from the build folder to /Applications), register again from here.
+    private func reRegisterIfAppMoved() {
+        guard #available(macOS 13.0, *) else { return }
+        let pathKey = "LoginItemBundlePath"
+        let path = Bundle.main.bundlePath
+        let service = SMAppService.mainApp
+        guard service.status == .enabled else { return }
+        if UserDefaults.standard.string(forKey: pathKey) == path { return }
+        Task {
+            do {
+                try await service.unregister()
+                try service.register()
+                UserDefaults.standard.set(path, forKey: pathKey)
+                AppLogger.shared.info("Login item re-registered for \(path)")
+            } catch {
+                AppLogger.shared.error("Failed to re-register login item: \(error.localizedDescription)")
+            }
         }
     }
 
