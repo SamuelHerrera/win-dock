@@ -10,6 +10,20 @@ import IOKit
 import IOKit.ps
 #endif
 
+// Private WindowServer calls: macOS ignores cursor changes from an app that isn't frontmost.
+// The taskbar never becomes frontmost (non-activating panel), so without this a resize
+// cursor left by the window above it stays on screen while the mouse is over the taskbar.
+@_silgen_name("_CGSDefaultConnection")
+private func _CGSDefaultConnection() -> Int32
+@_silgen_name("CGSSetConnectionProperty") @discardableResult
+private func CGSSetConnectionProperty(_ cid: Int32, _ targetCID: Int32, _ key: CFString, _ value: CFTypeRef) -> Int32
+
+private let enableBackgroundCursor: Void = {
+    let cid = _CGSDefaultConnection()
+    let result = CGSSetConnectionProperty(cid, cid, "SetsCursorInBackground" as CFString, kCFBooleanTrue)
+    AppLogger.shared.info("SetsCursorInBackground: \(result == 0 ? "enabled" : "failed (\(result))")")
+}()
+
 class DockWindow: NSPanel {
     private var isPreview: Bool {
         ProcessInfo.processInfo.environment["XCODE_RUNNING_FOR_PREVIEWS"] == "1"
@@ -43,6 +57,7 @@ class DockWindow: NSPanel {
                   backing: .buffered,
                   defer: false)
         targetDisplayID = screen.flatMap { DockWindow.displayID(of: $0) }
+        _ = enableBackgroundCursor
         if !isPreview {
             setup()
         }
