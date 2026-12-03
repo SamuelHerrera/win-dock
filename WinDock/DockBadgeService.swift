@@ -90,7 +90,7 @@ actor DockBadgeService {
                 guard let bundleId = resolveBundleIdentifier(of: item, runningApps: runningApps) else { continue }
 
                 let count = parseBadgeText(statusLabel)
-                if count > 0 {
+                if count != 0 {
                     result[bundleId] = count
                 }
             }
@@ -100,8 +100,11 @@ actor DockBadgeService {
         return result
     }
 
+    /// Badge value for a badge with no number in it (e.g. Slack's "•" for unread activity).
+    nonisolated static let dotBadge = -1
+
     /// Parses badge text into a numeric count.
-    /// Handles: "3", "99+", "5 new items", non-numeric text -> 1
+    /// Handles: "3", "99+", "5 new items", non-numeric text -> `dotBadge`
     nonisolated static func parseBadgeText(_ text: String) -> Int {
         let trimmed = text.trimmingCharacters(in: .whitespaces)
         if trimmed.isEmpty { return 0 }
@@ -123,8 +126,8 @@ actor DockBadgeService {
             return max(count, 0)
         }
 
-        // Non-numeric badge text (e.g. "New") → treat as 1
-        return 1
+        // Non-numeric badge text (e.g. "•", "New") → shown as a dot
+        return dotBadge
     }
 
     // MARK: - Bundle Resolution

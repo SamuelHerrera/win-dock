@@ -138,7 +138,7 @@ struct AppDockItem: View {
             }
                         
             // Notification badge (top-right)
-            if app.hasNotifications && app.notificationCount > 0 {
+            if app.hasNotifications && app.notificationCount != 0 {
                 notificationBadge
             }
 
@@ -176,7 +176,27 @@ struct AppDockItem: View {
         .frame(width: iconFrame + size * 0.3, height: iconFrame + size * 0.3, alignment: .bottomTrailing)
     }
 
+    @ViewBuilder
     private var notificationBadge: some View {
+        if app.notificationCount < 0 {
+            // A badge without a number (e.g. Slack's unread dot): a plain red dot.
+            VStack {
+                HStack {
+                    Spacer()
+                    Circle()
+                        .fill(Color.red)
+                        .frame(width: 9, height: 9)
+                        .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                        .offset(x: 2, y: 1)
+                }
+                Spacer()
+            }
+        } else {
+            numberBadge
+        }
+    }
+
+    private var numberBadge: some View {
         VStack {
             HStack {
                 Spacer()
@@ -291,7 +311,9 @@ struct AppDockItem: View {
         } else {
             parts.append("not running")
         }
-        if app.hasNotifications && app.notificationCount > 0 {
+        if app.hasNotifications && app.notificationCount < 0 {
+            parts.append("new activity")
+        } else if app.hasNotifications && app.notificationCount > 0 {
             parts.append("\(app.notificationCount) notification\(app.notificationCount == 1 ? "" : "s")")
         }
         return parts.joined(separator: ", ")

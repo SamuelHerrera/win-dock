@@ -465,7 +465,7 @@ class AppManager: ObservableObject {
         var changed = false
         for i in dockApps.indices {
             let newCount = badges[dockApps[i].bundleIdentifier] ?? 0
-            let newHas = newCount > 0
+            let newHas = newCount != 0
             if dockApps[i].notificationCount != newCount || dockApps[i].hasNotifications != newHas {
                 dockApps[i].notificationCount = newCount
                 dockApps[i].hasNotifications = newHas
@@ -603,7 +603,7 @@ class AppManager: ObservableObject {
             runningApplication: app,
             windows: windows,
             notificationCount: notificationCount,
-            hasNotifications: notificationCount > 0,
+            hasNotifications: notificationCount != 0,
             additionalProcesses: Array(processes.dropFirst())
         )
     }
