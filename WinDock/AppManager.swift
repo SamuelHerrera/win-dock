@@ -38,7 +38,7 @@ let kAXFullscreenAttribute = "AXFullScreen" as CFString
 // These replace AppleScript-based activation to avoid "Choose Application" popups
 
 /// Focus a window using private macOS APIs
-private func focusWindowWithPrivateAPIs(windowID: CGWindowID, pid: pid_t) {
+func focusWindowWithPrivateAPIs(windowID: CGWindowID, pid: pid_t) {
     var psn = ProcessSerialNumber()
     getProcessForPID(pid, &psn)
     _SLPSSetFrontProcessWithOptions(&psn, windowID, SLPSMode.userGenerated.rawValue)
@@ -449,15 +449,26 @@ class AppManager: ObservableObject {
     }
     
     private func setupInputMonitor() {
-        inputMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp, .keyUp]) { [weak self] event in
+        inputMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp, .keyDown, .keyUp]) { [weak self] event in
             // Typing doesn't change windows; only ⌘ shortcuts (⌘W, ⌘N, ⌘M, ⌘Q…) and Escape can.
-            if event.type == .keyUp,
+            if event.type == .keyUp || event.type == .keyDown,
                !event.modifierFlags.contains(.command), event.keyCode != 53 { return }
-            // Give the app a moment to actually close/open the window before re-reading.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                Task { @MainActor [weak self] in
-                    await self?.windowService.clearAllCaches()
-                    self?.coordinator.scheduleUpdate(reason: "user_input")
+            let began = event.type == .leftMouseDown || event.type == .keyDown
+            Task { @MainActor [weak self] in
+                if began {
+                    FocusHandoff.shared.noteInputBegan()
+                    return
+                }
+                FocusHandoff.shared.noteInputEnded()
+                // Re-read windows once the app has closed/opened the window, and again after
+                // the minimize animation has finished.
+                for delay in [0.3, 0.9] {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        Task { @MainActor [weak self] in
+                            await self?.windowService.clearAllCaches()
+                            self?.coordinator.scheduleUpdate(reason: "user_input")
+                        }
+                    }
                 }
             }
         }

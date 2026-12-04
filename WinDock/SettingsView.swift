@@ -107,6 +107,7 @@ struct GeneralSettingsTab: View {
     @AppStorage("paddingVertical") private var paddingVertical: Double = 0.0
     @AppStorage("paddingHorizontal") private var paddingHorizontal: Double = 0.0
     @AppStorage("enableWindowsResize") private var enableWindowsResize: Bool = true
+    @AppStorage(FocusHandoff.settingKey) private var focusNextWindow: Bool = true
     
     let dockManager: MacOSDockManager
     
@@ -159,6 +160,7 @@ struct GeneralSettingsTab: View {
                 .disabled(dockPosition == .left || dockPosition == .right)
             Toggle("Show system tray", isOn: $showSystemTray)
             Toggle("Show Task View button", isOn: $showTaskView)
+            Toggle("Focus the next window when the last one is minimized or closed", isOn: $focusNextWindow)
             
             VStack(alignment: .leading, spacing: 4) {
                 Toggle("Prevent windows from overlapping taskbar", isOn: $enableWindowsResize)
