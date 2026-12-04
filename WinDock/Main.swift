@@ -131,6 +131,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             PrivateAPIHealthCheck.shared.run()
         }
 
+        // Build the Start menu's app list and icons in the background, so its first open is instant.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            InstalledAppsService.shared.refresh()
+        }
+
         // Initialize tracking variables
         lastDockPosition = dockPosition
         lastDockSize = UserDefaults.standard.string(forKey: "dockSize") ?? "medium"

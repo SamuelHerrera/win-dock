@@ -20,9 +20,11 @@ struct StartMenuView: View {
         guard !q.isEmpty else { return installed.apps }
         // Names that start with the query first, then any name or bundle id that contains it.
         let starts = installed.apps.filter { $0.name.range(of: q, options: [.caseInsensitive, .diacriticInsensitive, .anchored]) != nil }
+        // Also match the last part of the bundle id ("code" finds Visual Studio Code), not "com.…".
         let contains = installed.apps.filter {
             !starts.contains($0) &&
-            ($0.name.localizedCaseInsensitiveContains(q) || $0.id.localizedCaseInsensitiveContains(q))
+            ($0.name.localizedCaseInsensitiveContains(q) ||
+             (q.count >= 3 && ($0.id.split(separator: ".").last.map { $0.localizedCaseInsensitiveContains(q) } ?? false)))
         }
         return starts + contains
     }
@@ -454,10 +456,21 @@ struct StartMenuAppTile: View {
     var body: some View {
         Button(action: action) {
             VStack(spacing: 5) {
-                Image(nsImage: IconCache.shared.icon(forBundleId: app.id, appURL: app.url))
+                Image(nsImage: app.icon)
                     .resizable()
                     .interpolation(.high)
                     .frame(width: 40, height: 40)
+                    .overlay(alignment: .bottomTrailing) {
+                        if let remote = app.remote {
+                            Image(systemName: remote == .phone ? "iphone" : "desktopcomputer")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(width: 16, height: 16)
+                                .background(Circle().fill(Color.accentColor))
+                                .overlay(Circle().stroke(Color(NSColor.windowBackgroundColor), lineWidth: 1.5))
+                                .offset(x: 3, y: 3)
+                        }
+                    }
                 Text(app.name)
                     .font(.system(size: 11))
                     .foregroundColor(.primary)
@@ -476,12 +489,15 @@ struct StartMenuAppTile: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(app.name)
+        .help(app.remote == nil ? app.name
+              : "\(app.name) — \(app.remote == .phone ? "phone" : "computer") app, opens through TwinDesk")
         .onHover { isHovered = $0 }
         .contextMenu {
             Button("Open", action: action)
-            Button("Show in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([app.url])
+            if app.remote == nil {
+                Button("Show in Finder") {
+                    NSWorkspace.shared.activateFileViewerSelecting([app.url])
+                }
             }
         }
     }
