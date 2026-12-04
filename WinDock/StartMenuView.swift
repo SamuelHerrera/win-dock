@@ -5,213 +5,240 @@ struct StartMenuView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject private var userProfile = UserProfileManager.shared
 
+    @ObservedObject private var installed = InstalledAppsService.shared
+    @State private var query = ""
+    @State private var selection = 0
+    @FocusState private var searchFocused: Bool
+
+    private let columns = 6
+    private var gridItems: [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: 4), count: columns)
+    }
+
+    private var visibleApps: [InstalledApp] {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return installed.apps }
+        // Names that start with the query first, then any name or bundle id that contains it.
+        let starts = installed.apps.filter { $0.name.range(of: q, options: [.caseInsensitive, .diacriticInsensitive, .anchored]) != nil }
+        let contains = installed.apps.filter {
+            !starts.contains($0) &&
+            ($0.name.localizedCaseInsensitiveContains(q) || $0.id.localizedCaseInsensitiveContains(q))
+        }
+        return starts + contains
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // User Info Header
-            HStack(spacing: 12) {
-                if let profileImage = userProfile.userProfileImage {
-                    Image(nsImage: profileImage)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .frame(width: 32, height: 32)
-                        .clipShape(Circle())
-                        .overlay(Circle().stroke(Color.accentColor.opacity(0.2), lineWidth: 1))
-                } else {
-                    Image(systemName: "person.crop.circle")
-                        .font(.system(size: 32))
-                        .foregroundColor(.secondary)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(getUserDisplayName())
-                        .font(.headline)
-                        .fontWeight(.medium)
-                        .foregroundColor(.primary)
-                    Text(NSFullUserName())
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                }
+        VStack(spacing: 0) {
+            searchField
+                .padding(.horizontal, 16)
+                .padding(.top, 16)
+                .padding(.bottom, 10)
+
+            HStack {
+                Text(query.isEmpty ? "All apps" : "Results")
+                    .font(.system(size: 12, weight: .semibold))
                 Spacer()
-                Button(action: { dismiss() }) {
-                    Image(systemName: "xmark")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                Text("\(visibleApps.count)")
+                    .font(.system(size: 11))
+                    .foregroundColor(.secondary)
+            }
+            .padding(.horizontal, 22)
+            .padding(.bottom, 6)
+
+            appGrid
+
+            Divider()
+            footer
+        }
+        .frame(width: 540, height: 600)
+        .background(Color(NSColor.windowBackgroundColor))
+        .onAppear {
+            userProfile.loadUserProfile()
+            installed.refresh()
+            NSApp.activate()
+            DispatchQueue.main.async { searchFocused = true }
+        }
+        .onDisappear(perform: restoreFrontAppIfNeeded)
+        .onChange(of: query) { _, _ in selection = 0 }
+    }
+
+    // MARK: - Search
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundColor(.secondary)
+            TextField("Search apps", text: $query)
+                .textFieldStyle(.plain)
+                .font(.system(size: 14))
+                .focused($searchFocused)
+                .onSubmit(launchSelection)
+                .onKeyPress(.downArrow) { moveSelection(by: columns) }
+                .onKeyPress(.upArrow) { moveSelection(by: -columns) }
+                .onKeyPress(.rightArrow) { query.isEmpty ? moveSelection(by: 1) : .ignored }
+                .onKeyPress(.leftArrow) { query.isEmpty ? moveSelection(by: -1) : .ignored }
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(Color(NSColor.controlBackgroundColor))
-            Divider()
-            
-            // Quick Actions
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Quick Actions")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                
-                VStack(spacing: 2) {
-                    StartMenuButton(
-                        title: "Close All Windows",
-                        icon: "xmark.square.fill",
-                        action: closeAllWindows
-                    )
-                    Divider()
-                        .padding(.horizontal, 16)
-                    StartMenuButton(
-                        title: "Bluetooth Settings",
-                        icon: "dot.radiowaves.left.and.right",
-                        action: openBluetoothSettings
-                    )
-                    StartMenuButton(
-                        title: "Network Settings",
-                        icon: "network",
-                        action: openNetworkSettings
-                    )
-                    StartMenuButton(
-                        title: "System Settings",
-                        icon: "gear",
-                        action: openSystemSettings
-                    )
-                    
-                    StartMenuButton(
-                        title: "Hide All Windows",
-                        icon: "eye.slash.fill",
-                        action: hideAllWindows
-                    )
-                    
-                    StartMenuButton(
-                        title: "Show Desktop",
-                        icon: "rectangle.dashed",
-                        action: showDesktop
-                    )
-                    
-                    Divider()
-                        .padding(.horizontal, 16)
-                    
-                    StartMenuButton(
-                        title: "Activity Monitor",
-                        icon: "chart.bar.fill",
-                        action: openActivityMonitor
-                    )
-                    
-                    StartMenuButton(
-                        title: "Terminal",
-                        icon: "terminal.fill",
-                        action: openTerminal
-                    )
-                    
-                    StartMenuButton(
-                        title: "System Preferences",
-                        icon: "gearshape.fill",
-                        action: openSystemPreferences
-                    )
-                    
-                    StartMenuButton(
-                        title: "Finder",
-                        icon: "folder.fill",
-                        action: openFinder
-                    )
-                    
-                    Divider()
-                        .padding(.horizontal, 16)
-                    
-                    StartMenuButton(
-                        title: "Mission Control",
-                        icon: "square.grid.3x3",
-                        action: openMissionControl
-                    )
-                    
-                    StartMenuButton(
-                        title: "Launchpad",
-                        icon: "grid.circle.fill",
-                        action: openLaunchpad
-                    )
-                }
-            }
-            .padding(.bottom, 8)
-            
-            Divider()
-            
-            // App Options
-            VStack(alignment: .leading, spacing: 4) {
-                Text("WinDock")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                
-                VStack(spacing: 2) {
-                    StartMenuButton(
-                        title: "Settings",
-                        icon: "gearshape.fill",
-                        action: openWinDockSettings
-                    )
-                    
-                    StartMenuButton(
-                        title: "Quit WinDock",
-                        icon: "xmark.circle.fill",
-                        action: quitWinDock
-                    )
-                }
-            }
-            .padding(.bottom, 8)
-            
-            Divider()
-            
-            // Power Options
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Power")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-                
-                VStack(spacing: 2) {
-                    StartMenuButton(
-                        title: "Sleep",
-                        icon: "moon.fill",
-                        action: sleep
-                    )
-                    
-                    StartMenuButton(
-                        title: "Restart",
-                        icon: "arrow.clockwise",
-                        action: restart
-                    )
-                    
-                    StartMenuButton(
-                        title: "Shut Down",
-                        icon: "power",
-                        action: shutdown
-                    )
-                    
-                    StartMenuButton(
-                        title: "Lock Screen",
-                        icon: "lock.fill",
-                        action: lockScreen
-                    )
-                    
-                    StartMenuButton(
-                        title: "Log Out",
-                        icon: "person.crop.circle.badge.minus",
-                        action: logOut
-                    )
-                }
-            }
-            .padding(.bottom, 16)
         }
-        .frame(width: 280)
-        .background(Color(NSColor.windowBackgroundColor))
-        .cornerRadius(12)
-        .shadow(color: Color.black.opacity(0.2), radius: 20, x: 0, y: 10)
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .stroke(Color.black.opacity(0.1), lineWidth: 1)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color(NSColor.controlBackgroundColor))
         )
-        .onAppear {
-            userProfile.loadUserProfile()
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(searchFocused ? Color.accentColor.opacity(0.6) : Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private func moveSelection(by delta: Int) -> KeyPress.Result {
+        let count = visibleApps.count
+        guard count > 0 else { return .ignored }
+        selection = min(max(selection + delta, 0), count - 1)
+        return .handled
+    }
+
+    private func launchSelection() {
+        let apps = visibleApps
+        guard apps.indices.contains(selection) else { return }
+        launch(apps[selection])
+    }
+
+    private func launch(_ app: InstalledApp) {
+        installed.launch(app)
+        dismiss()
+    }
+
+    // MARK: - Apps
+
+    private var appGrid: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                if installed.apps.isEmpty {
+                    ProgressView().padding(.top, 60)
+                } else if visibleApps.isEmpty {
+                    Text("No apps match \u{201C}\(query)\u{201D}")
+                        .foregroundColor(.secondary)
+                        .padding(.top, 60)
+                } else {
+                    LazyVGrid(columns: gridItems, spacing: 6) {
+                        ForEach(Array(visibleApps.enumerated()), id: \.element.id) { index, app in
+                            StartMenuAppTile(app: app, isSelected: index == selection && (!query.isEmpty || selection > 0)) {
+                                launch(app)
+                            }
+                            .id(app.id)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
+                }
+            }
+            .onChange(of: selection) { _, newValue in
+                let apps = visibleApps
+                guard apps.indices.contains(newValue) else { return }
+                withAnimation(.easeOut(duration: 0.1)) { proxy.scrollTo(apps[newValue].id) }
+            }
+        }
+    }
+
+    // MARK: - Footer: account, quick settings, power
+
+    private var footer: some View {
+        HStack(spacing: 10) {
+            avatar
+            Text(getUserDisplayName())
+                .font(.system(size: 13, weight: .medium))
+                .lineLimit(1)
+            Spacer()
+
+            Menu {
+                Section("Windows") {
+                    Button("Show Desktop", systemImage: "rectangle.dashed", action: showDesktop)
+                    Button("Hide All Windows", systemImage: "eye.slash", action: hideAllWindows)
+                    Button("Close All Windows", systemImage: "xmark.square", action: closeAllWindows)
+                    Button("Mission Control", systemImage: "square.grid.3x3", action: openMissionControl)
+                }
+                Section("System") {
+                    Menu {
+                        Button("System Settings", systemImage: "gear", action: openSystemSettings)
+                        Divider()
+                        Button("Bluetooth", systemImage: "dot.radiowaves.left.and.right", action: openBluetoothSettings)
+                        Button("Network", systemImage: "network", action: openNetworkSettings)
+                    } label: {
+                        Label("Settings", systemImage: "gear")
+                    }
+                    Menu {
+                        Button("Finder", systemImage: "folder", action: openFinder)
+                        Button("Terminal", systemImage: "terminal", action: openTerminal)
+                        Button("Activity Monitor", systemImage: "chart.bar", action: openActivityMonitor)
+                    } label: {
+                        Label("Tools", systemImage: "wrench.and.screwdriver")
+                    }
+                }
+                Section("WinDock") {
+                    Button("WinDock Settings\u{2026}", systemImage: "slider.horizontal.3", action: openWinDockSettings)
+                    Button("Quit WinDock", systemImage: "xmark.circle", action: quitWinDock)
+                }
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Quick settings")
+
+            Menu {
+                Button("Lock Screen", systemImage: "lock", action: lockScreen)
+                Button("Sleep", systemImage: "moon", action: sleep)
+                Divider()
+                Button("Log Out\u{2026}", systemImage: "rectangle.portrait.and.arrow.right", action: logOut)
+                Button("Restart\u{2026}", systemImage: "arrow.clockwise", action: restart)
+                Button("Shut Down\u{2026}", systemImage: "power", action: shutdown)
+            } label: {
+                Image(systemName: "power")
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Power")
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(Color(NSColor.controlBackgroundColor).opacity(0.6))
+    }
+
+    @ViewBuilder private var avatar: some View {
+        if let profileImage = userProfile.userProfileImage {
+            Image(nsImage: profileImage)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+                .frame(width: 26, height: 26)
+                .clipShape(Circle())
+        } else {
+            Image(systemName: "person.crop.circle.fill")
+                .font(.system(size: 24))
+                .foregroundColor(.secondary)
+        }
+    }
+
+    /// Opening the menu makes WinDock the active app. If closing it did not bring another app forward
+    /// (Escape, click outside), give focus back to the app whose window is on top, so typing goes there.
+    private func restoreFrontAppIfNeeded() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier else { return }
+            let me = ProcessInfo.processInfo.processIdentifier
+            guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]],
+                  let pid = info.first(where: {
+                      ($0[kCGWindowLayer as String] as? Int) == 0 && ($0[kCGWindowOwnerPID as String] as? pid_t) != me
+                  })?[kCGWindowOwnerPID as String] as? pid_t,
+                  let app = NSRunningApplication(processIdentifier: pid) else { return }
+            NSApp.yieldActivation(to: app)
+            app.activate()
         }
     }
 
@@ -413,6 +440,49 @@ struct StartMenuView: View {
         appleScript.executeAndReturnError(&error)
         if let error = error {
             AppLogger.shared.error("AppleScript error: \(error)")
+        }
+    }
+}
+
+struct StartMenuAppTile: View {
+    let app: InstalledApp
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                Image(nsImage: IconCache.shared.icon(forBundleId: app.id, appURL: app.url))
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 40, height: 40)
+                Text(app.name)
+                    .font(.system(size: 11))
+                    .foregroundColor(.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.center)
+                    .frame(height: 28, alignment: .top)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .padding(.horizontal, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(isSelected ? Color.accentColor.opacity(0.18)
+                          : isHovered ? Color.primary.opacity(0.07) : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(app.name)
+        .onHover { isHovered = $0 }
+        .contextMenu {
+            Button("Open", action: action)
+            Button("Show in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([app.url])
+            }
         }
     }
 }
