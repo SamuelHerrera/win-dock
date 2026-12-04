@@ -317,7 +317,7 @@ struct DockDropDelegate: DropDelegate {
                 return
             }
             
-            guard let fromIndex = currentApps.firstIndex(of: draggedApp) else {
+            guard let fromIndex = currentApps.firstIndex(where: { $0.id == draggedApp.id }) else {
                 AppLogger.shared.error("Could not find index of dragged app")
                 return
             }

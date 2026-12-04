@@ -172,6 +172,10 @@ struct DockApp: Identifiable, Hashable {
     var additionalProcesses: [NSRunningApplication] = []
     /// Set when this item stands for one Chrome profile's windows.
     var profile: ChromeProfile? = nil
+    /// isActive/isHidden read live process state, so they are captured at update time
+    /// to let `==` notice when they change.
+    var activeSnapshot: Bool = false
+    var hiddenSnapshot: Bool = false
 
     var processes: [NSRunningApplication] {
         (runningApplication.map { [$0] } ?? []) + additionalProcesses
@@ -232,8 +236,21 @@ struct DockApp: Identifiable, Hashable {
         hasher.combine(id)
     }
     
+    /// Compares everything the taskbar draws. SwiftUI uses this to decide whether an item needs
+    /// redrawing, so comparing only `id` left closed apps and windows on screen until the next click.
     static func == (lhs: DockApp, rhs: DockApp) -> Bool {
         lhs.id == rhs.id
+            && lhs.isPinned == rhs.isPinned
+            && lhs.notificationCount == rhs.notificationCount
+            && lhs.hasNotifications == rhs.hasNotifications
+            && lhs.activeSnapshot == rhs.activeSnapshot
+            && lhs.hiddenSnapshot == rhs.hiddenSnapshot
+            && lhs.processes.map(\.processIdentifier) == rhs.processes.map(\.processIdentifier)
+            && lhs.windows.count == rhs.windows.count
+            && zip(lhs.windows, rhs.windows).allSatisfy {
+                $0.windowID == $1.windowID && $0.isMinimized == $1.isMinimized
+                    && $0.isOnScreen == $1.isOnScreen && $0.title == $1.title
+            }
     }
 }
 
@@ -261,6 +278,9 @@ class AppManager: ObservableObject {
     private let windowService = WindowEnumerationService()
     private let badgeService = DockBadgeService()
     private var badgeRefreshTimer: Timer?
+    /// Window close/open/minimize sends no workspace notification, so other apps' clicks and
+    /// window shortcuts trigger a refresh instead.
+    private var inputMonitor: Any?
     // Monotonically increasing version; only the most-recently-started update writes dockApps.
     private var updateVersion: Int = 0
     /// Clicking the taskbar activates WinDock itself, so the app that was in front is remembered here.
@@ -282,6 +302,7 @@ class AppManager: ObservableObject {
         loadPinnedApps()
         loadDockAppOrder()
         setupWorkspaceNotifications()
+        setupInputMonitor()
         // Initial update through coordinator
         coordinator.scheduleUpdate(reason: "initial_load")
         startBadgeRefreshTimer()
@@ -292,6 +313,7 @@ class AppManager: ObservableObject {
             self?.stopMonitoring()
         }
         badgeRefreshTimer?.invalidate()
+        if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
         workspaceNotificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
         cancellables.removeAll()
     }
@@ -426,6 +448,21 @@ class AppManager: ObservableObject {
         workspaceNotificationObservers.append(unhideObserver)
     }
     
+    private func setupInputMonitor() {
+        inputMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseUp, .keyUp]) { [weak self] event in
+            // Typing doesn't change windows; only ⌘ shortcuts (⌘W, ⌘N, ⌘M, ⌘Q…) and Escape can.
+            if event.type == .keyUp,
+               !event.modifierFlags.contains(.command), event.keyCode != 53 { return }
+            // Give the app a moment to actually close/open the window before re-reading.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                Task { @MainActor [weak self] in
+                    await self?.windowService.clearAllCaches()
+                    self?.coordinator.scheduleUpdate(reason: "user_input")
+                }
+            }
+        }
+    }
+
     // Debouncing now handled by BackgroundTaskCoordinator
     // This method kept for backward compatibility but delegates to coordinator
     private func updateDockAppsDebounced() {
@@ -516,6 +553,7 @@ class AppManager: ObservableObject {
             let runningApps = NSWorkspace.shared.runningApplications
                 .filter { app in
                     // Filter out WinDock itself and only show regular apps
+                    !app.isTerminated &&
                     app.activationPolicy == .regular && 
                     app.bundleIdentifier != winDockId
                 }
@@ -550,6 +588,11 @@ class AppManager: ObservableObject {
                         newDockApps.append(app)
                     }
                 }
+            }
+
+            for i in newDockApps.indices {
+                newDockApps[i].activeSnapshot = newDockApps[i].isActive
+                newDockApps[i].hiddenSnapshot = newDockApps[i].isHidden
             }
 
             // Reorder based on saved order
