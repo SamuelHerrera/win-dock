@@ -23,6 +23,11 @@ struct SettingsView: View {
                     Label("Apps", systemImage: "app.badge")
                 }
 
+            ClaudeSettingsTab()
+                .tabItem {
+                    Label("Claude", systemImage: "sparkle")
+                }
+
             NotificationSettingsTab()
                 .tabItem {
                     Label("Notifications", systemImage: "bell.badge")

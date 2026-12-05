@@ -1,0 +1,352 @@
+import Foundation
+import AppKit
+import ApplicationServices
+
+struct ChatMessage: Codable, Identifiable, Equatable {
+    enum Role: String, Codable { case user, assistant, error }
+    var id = UUID()
+    var role: Role
+    var text: String
+}
+
+/// The app and window the user was in when they opened a chat, sent along as context.
+struct ChatContext: Equatable {
+    let appName: String
+    let bundleID: String?
+    let pid: pid_t
+    let windowTitle: String?
+
+    var label: String {
+        if let windowTitle, !windowTitle.isEmpty, windowTitle != appName { return "\(appName) · \(windowTitle)" }
+        return appName
+    }
+
+    var promptLine: String {
+        var line = "[Context: the user is in \(appName)"
+        if let windowTitle, !windowTitle.isEmpty { line += ", window \"\(windowTitle)\"" }
+        return line + ". Use it only if relevant.]"
+    }
+
+    /// The frontmost app other than WinDock, with its focused window's title.
+    static func captureFront() -> ChatContext? {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.bundleIdentifier != Bundle.main.bundleIdentifier else { return nil }
+        let element = AXUIElementCreateApplication(app.processIdentifier)
+        AXUIElementSetMessagingTimeout(element, 0.3)
+        var title: String?
+        var window: CFTypeRef?
+        if AXUIElementCopyAttributeValue(element, kAXFocusedWindowAttribute as CFString, &window) == .success,
+           let window, CFGetTypeID(window) == AXUIElementGetTypeID() {
+            var value: CFTypeRef?
+            if AXUIElementCopyAttributeValue(window as! AXUIElement, kAXTitleAttribute as CFString, &value) == .success {
+                title = value as? String
+            }
+        }
+        return ChatContext(appName: app.localizedName ?? "the front app", bundleID: app.bundleIdentifier,
+                           pid: app.processIdentifier, windowTitle: title)
+    }
+
+    /// Puts `text` on the clipboard, brings this app back and presses ⌘V in it.
+    func paste(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        NSRunningApplication(processIdentifier: pid)?.activate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            let source = CGEventSource(stateID: .combinedSessionState)
+            let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true)
+            let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false)
+            down?.flags = .maskCommand
+            up?.flags = .maskCommand
+            down?.post(tap: .cghidEventTap)
+            up?.post(tap: .cghidEventTap)
+        }
+    }
+}
+
+/// One chat with Claude, run through `claude -p` (the user's own Claude Code login, no API key).
+/// Each reply resumes the same Claude Code session, so the chat keeps its context.
+@MainActor
+final class ChatSession: ObservableObject, Identifiable {
+    nonisolated static let defaultTitle = "New chat"
+    static let systemPrompt = """
+    You are a quick assistant living in the user's taskbar (WinDock on macOS). Answer briefly and directly, \
+    in the user's language, in plain text with light Markdown. When asked to draft a message or reply, give \
+    only the draft text, ready to paste. Write only the answer itself: never narrate your reasoning, \
+    restate the request, or comment on these or any other instructions.
+    """
+
+    let id: UUID
+    @Published var title: String
+    @Published private(set) var messages: [ChatMessage]
+    @Published private(set) var claudeSessionID: String?
+    @Published private(set) var isStreaming = false
+    @Published var context: ChatContext?
+    /// Called after anything worth saving changes.
+    var onChange: (() -> Void)?
+
+    private var process: Process?
+    private var lastSentContext: ChatContext?
+    private var streamingIndex: Int?
+    private var sawOutput = false
+
+    init(id: UUID = UUID(), title: String = ChatSession.defaultTitle, messages: [ChatMessage] = [],
+         claudeSessionID: String? = nil) {
+        self.id = id
+        self.title = title
+        self.messages = messages
+        self.claudeSessionID = claudeSessionID
+    }
+
+    var lastAssistantText: String? {
+        guard let last = messages.last, last.role == .assistant, !last.text.isEmpty else { return nil }
+        return last.text
+    }
+
+    func reset() {
+        stop()
+        messages = []
+        claudeSessionID = nil
+        lastSentContext = nil
+        title = Self.defaultTitle
+        onChange?()
+    }
+
+    func stop() {
+        process?.terminate()
+        process = nil
+        finishStreaming()
+    }
+
+    func send(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !isStreaming else { return }
+        messages.append(ChatMessage(role: .user, text: text))
+        if title == Self.defaultTitle {
+            title = text.count > 32 ? String(text.prefix(31)) + "…" : text
+        }
+        guard let binary = ClaudeCLI.binaryPath else {
+            messages.append(ChatMessage(role: .error, text: "Claude Code isn't installed (no `claude` command found)."))
+            onChange?()
+            return
+        }
+
+        var prompt = text
+        if let context, context != lastSentContext {
+            prompt = context.promptLine + "\n\n" + text
+            lastSentContext = context
+        }
+        var arguments = ["-p", prompt, "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+                         "--tools", "", "--strict-mcp-config", "--append-system-prompt", Self.systemPrompt]
+        if let claudeSessionID { arguments += ["--resume", claudeSessionID] }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = arguments
+        process.currentDirectoryURL = ClaudeCLI.chatsDir
+        process.environment = ClaudeCLI.environment(chat: true)
+        let output = Pipe()
+        let errors = Pipe()
+        process.standardOutput = output
+        process.standardError = errors
+        process.standardInput = FileHandle.nullDevice
+
+        messages.append(ChatMessage(role: .assistant, text: ""))
+        streamingIndex = messages.count - 1
+        isStreaming = true
+        sawOutput = false
+
+        let lineBuffer = LineBuffer()
+        output.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
+            }
+            let lines = lineBuffer.append(data)
+            guard !lines.isEmpty else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self.handle(lines) }
+            }
+        }
+        process.terminationHandler = { finished in
+            let stderr = String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let status = finished.terminationStatus
+            // Let the last stdout lines land first.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                MainActor.assumeIsolated { self.processEnded(status: status, stderr: stderr) }
+            }
+        }
+        do {
+            try process.run()
+            self.process = process
+        } catch {
+            messages[messages.count - 1] = ChatMessage(role: .error, text: "Couldn't start Claude: \(error.localizedDescription)")
+            finishStreaming()
+        }
+        onChange?()
+    }
+
+    private func handle(_ lines: [Data]) {
+        for line in lines {
+            guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
+            if let session = object["session_id"] as? String, !session.isEmpty, claudeSessionID != session {
+                claudeSessionID = session
+            }
+            switch object["type"] as? String {
+            case "stream_event":
+                guard let event = object["event"] as? [String: Any],
+                      event["type"] as? String == "content_block_delta",
+                      let delta = event["delta"] as? [String: Any],
+                      delta["type"] as? String == "text_delta",
+                      let text = delta["text"] as? String else { continue }
+                appendToStream(text)
+            case "assistant":
+                guard let message = object["message"] as? [String: Any],
+                      let content = message["content"] as? [[String: Any]] else { continue }
+                let text = content.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
+                    .joined(separator: "\n")
+                if !text.isEmpty, let index = streamingIndex {
+                    messages[index].text = text
+                    sawOutput = true
+                }
+            case "result":
+                if object["is_error"] as? Bool == true, let index = streamingIndex {
+                    let detail = (object["result"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Claude returned an error."
+                    messages[index] = ChatMessage(role: .error, text: detail)
+                    sawOutput = true
+                }
+                finishStreaming()
+            default:
+                continue
+            }
+        }
+    }
+
+    private func appendToStream(_ text: String) {
+        guard let index = streamingIndex, index < messages.count else { return }
+        messages[index].text += text
+        sawOutput = true
+    }
+
+    private func processEnded(status: Int32, stderr: String) {
+        guard isStreaming else { return }
+        if !sawOutput, let index = streamingIndex, index < messages.count {
+            let reason = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            messages[index] = ChatMessage(role: .error, text: status == 15 ? "Stopped." :
+                (reason.isEmpty ? "Claude exited with status \(status)." : String(reason.suffix(400))))
+        }
+        finishStreaming()
+    }
+
+    private func finishStreaming() {
+        if let index = streamingIndex, index < messages.count,
+           messages[index].role == .assistant, messages[index].text.isEmpty {
+            messages.remove(at: index)
+        }
+        streamingIndex = nil
+        isStreaming = false
+        process = nil
+        onChange?()
+    }
+
+    // MARK: Persistence
+
+    struct Stored: Codable {
+        var id: UUID
+        var title: String
+        var messages: [ChatMessage]
+        var claudeSessionID: String?
+    }
+
+    var stored: Stored { Stored(id: id, title: title, messages: messages, claudeSessionID: claudeSessionID) }
+
+    convenience init(_ stored: Stored) {
+        self.init(id: stored.id, title: stored.title, messages: stored.messages, claudeSessionID: stored.claudeSessionID)
+    }
+
+    func continueInClaudeCode() {
+        guard let claudeSessionID else { return }
+        ClaudeCLI.continueInTerminal(sessionID: claudeSessionID, directory: ClaudeCLI.chatsDir.path)
+    }
+}
+
+/// Splits streamed stdout into complete lines (thread-safe; used from the pipe's handler).
+final class LineBuffer: @unchecked Sendable {
+    private var pending = Data()
+    private let lock = NSLock()
+
+    func append(_ data: Data) -> [Data] {
+        lock.lock()
+        defer { lock.unlock() }
+        pending.append(data)
+        guard let last = pending.lastIndex(of: 0x0A) else { return [] }
+        let complete = pending[..<last]
+        pending = Data(pending[pending.index(after: last)...])
+        return complete.split(separator: 0x0A).map { Data($0) }
+    }
+}
+
+/// The chats WinDock keeps: the Ask panel's (A), and the named panel chats (D). Saved to Chats/chats.json.
+@MainActor
+final class ChatStore: ObservableObject {
+    static let shared = ChatStore()
+
+    let askChat: ChatSession
+    @Published private(set) var panelChats: [ChatSession] = []
+
+    private struct File: Codable {
+        var ask: ChatSession.Stored?
+        var panels: [ChatSession.Stored]
+    }
+
+    private var fileURL: URL { ClaudeCLI.chatsDir.appendingPathComponent("chats.json") }
+    private var saveTask: Task<Void, Never>?
+
+    private init() {
+        var file = File(ask: nil, panels: [])
+        if let data = try? Data(contentsOf: ClaudeCLI.chatsDir.appendingPathComponent("chats.json")),
+           let decoded = try? JSONDecoder().decode(File.self, from: data) {
+            file = decoded
+        }
+        askChat = file.ask.map(ChatSession.init) ?? ChatSession()
+        panelChats = file.panels.map(ChatSession.init)
+        askChat.onChange = { [weak self] in self?.scheduleSave() }
+        for chat in panelChats { chat.onChange = { [weak self] in self?.scheduleSave() } }
+    }
+
+    @discardableResult
+    func newPanelChat() -> ChatSession {
+        let chat = ChatSession()
+        chat.onChange = { [weak self] in self?.scheduleSave() }
+        panelChats.append(chat)
+        scheduleSave()
+        return chat
+    }
+
+    func delete(_ chat: ChatSession) {
+        chat.stop()
+        panelChats.removeAll { $0.id == chat.id }
+        scheduleSave()
+    }
+
+    func rename(_ chat: ChatSession, to title: String) {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        chat.title = trimmed
+        objectWillChange.send()
+        scheduleSave()
+    }
+
+    private func scheduleSave() {
+        objectWillChange.send()
+        saveTask?.cancel()
+        saveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled, let self else { return }
+            let file = File(ask: self.askChat.stored, panels: self.panelChats.map(\.stored))
+            if let data = try? JSONEncoder().encode(file) {
+                try? data.write(to: self.fileURL, options: .atomic)
+            }
+        }
+    }
+}

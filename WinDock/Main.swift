@@ -131,6 +131,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
             PrivateAPIHealthCheck.shared.run()
         }
 
+        // The taskbar's Claude section (mode, hotkeys, agent feed): Settings › Claude.
+        ClaudeUI.shared.start()
+
         // Build the Start menu's app list and icons in the background, so its first open is instant.
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
             InstalledAppsService.shared.refresh()

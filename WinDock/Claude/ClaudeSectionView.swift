@@ -1,0 +1,839 @@
+import SwiftUI
+import AppKit
+
+private let claudeClay = Color(red: 0.85, green: 0.47, blue: 0.34)
+
+/// The taskbar's right section: one of the five Claude modes, picked in Settings › Claude.
+struct ClaudeSectionView: View {
+    @ObservedObject private var ui = ClaudeUI.shared
+
+    var body: some View {
+        switch ui.mode {
+        case .off: EmptyView()
+        case .ask: AskButton()
+        case .sessions: AgentChipsView(limit: 5)
+        case .inbox: InboxButton()
+        case .panels: PanelChatsBar()
+        case .command:
+            HStack(spacing: 6) {
+                AgentChipsView(limit: 3)
+                CommandFieldButton()
+            }
+        }
+    }
+}
+
+// MARK: - A · Ask panel
+
+struct AskButton: View {
+    @ObservedObject private var ui = ClaudeUI.shared
+    @AppStorage("dockSize") private var dockSize: DockSize = .medium
+
+    var body: some View {
+        Button { ui.toggleAsk() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "sparkle").font(.system(size: 11, weight: .bold))
+                Text("Ask").font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundStyle(claudeClay)
+            .padding(.horizontal, 10)
+            .frame(height: dockSize.isCompact ? 24 : 28)
+            .background(Capsule().fill(claudeClay.opacity(ui.askPresented ? 0.25 : 0.12)))
+            .overlay(Capsule().stroke(claudeClay.opacity(0.6), lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("Ask Claude (⌥Space)")
+        .popover(isPresented: $ui.askPresented, arrowEdge: .top) {
+            AskPanelView()
+        }
+    }
+}
+
+struct AskPanelView: View {
+    @ObservedObject private var chat = ChatStore.shared.askChat
+
+    var body: some View {
+        ChatView(chat: chat, title: "Claude", showsContext: true,
+                 onNewChat: { chat.reset() },
+                 onPopOut: {
+                     ClaudeUI.shared.askPresented = false
+                     ChatWindowManager.shared.show(chat)
+                 },
+                 onClose: { ClaudeUI.shared.askPresented = false })
+            .frame(width: 380, height: 480)
+    }
+}
+
+// MARK: - B · Agent sessions as taskbar items
+
+struct AgentStatusIcon: View {
+    let state: AgentState
+    var size: CGFloat = 10
+
+    var body: some View {
+        switch state {
+        case .working:
+            ProgressView().controlSize(.mini).frame(width: size + 4, height: size + 4)
+                .accessibilityLabel("Working")
+        case .needsYou:
+            Circle().fill(Color.orange).frame(width: size, height: size)
+                .accessibilityLabel("Waiting for you")
+        case .done:
+            Image(systemName: "checkmark").font(.system(size: size, weight: .bold)).foregroundStyle(Color.green)
+                .accessibilityLabel("Done")
+        }
+    }
+}
+
+func agentElapsed(_ from: Date, now: Date) -> String {
+    let minutes = Int(now.timeIntervalSince(from) / 60)
+    if minutes < 1 { return "just now" }
+    if minutes < 60 { return "\(minutes) min" }
+    return "\(minutes / 60) h \(minutes % 60) min"
+}
+
+func agentStateLabel(_ state: AgentState) -> String {
+    switch state {
+    case .working: return "Working"
+    case .needsYou: return "Waiting for you"
+    case .done: return "Done"
+    }
+}
+
+struct AgentChipsView: View {
+    let limit: Int
+    @ObservedObject private var service = AgentStatusService.shared
+    @State private var showOverflow = false
+
+    var body: some View {
+        let chips = service.chips
+        HStack(spacing: 4) {
+            ForEach(Self.shown(chips, limit: limit)) { session in
+                AgentChip(session: session)
+            }
+            if chips.count > limit {
+                Button { showOverflow.toggle() } label: {
+                    Text("+\(chips.count - limit)")
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.08)))
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showOverflow, arrowEdge: .top) { InboxListView() }
+            }
+        }
+        .onAppear { service.start() }
+    }
+}
+
+extension AgentChipsView {
+    /// With more sessions than room, keep the ones that matter (waiting, then working, then the newest done),
+    /// still drawn in their stable order so chips don't jump around.
+    static func shown(_ chips: [AgentSession], limit: Int) -> [AgentSession] {
+        guard chips.count > limit else { return chips }
+        let keep = Set(chips.sorted {
+            $0.state != $1.state ? $0.state < $1.state : $0.stateSince > $1.stateSince
+        }.prefix(limit).map(\.id))
+        return chips.filter { keep.contains($0.id) }
+    }
+}
+
+struct AgentChip: View {
+    let session: AgentSession
+    @ObservedObject private var service = AgentStatusService.shared
+    @State private var hovering = false
+    @State private var hoveringCard = false
+    @State private var showCard = false
+    @State private var cardTask: Task<Void, Never>?
+
+    var body: some View {
+        Button { service.open(session) } label: {
+            HStack(spacing: 5) {
+                AgentStatusIcon(state: session.state)
+                Text(session.project)
+                    .font(.system(size: 12, weight: session.state == .needsYou ? .semibold : .regular))
+                    .lineLimit(1)
+                    .frame(maxWidth: 110)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 24)
+            .background(RoundedRectangle(cornerRadius: 6).fill(background))
+            .overlay(RoundedRectangle(cornerRadius: 6)
+                .stroke(session.state == .needsYou ? Color.orange.opacity(0.8) : Color.clear, lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(session.project), \(agentStateLabel(session.state))")
+        .onHover { hovering = $0; updateCard() }
+        .popover(isPresented: $showCard, arrowEdge: .top) {
+            AgentCard(session: session, onClose: { showCard = false })
+                .onHover { hoveringCard = $0; updateCard() }
+        }
+        .contextMenu {
+            Button("Open session") { service.open(session) }
+            Button("Open folder") { service.openFolder(session) }
+                .disabled(session.cwd.isEmpty)
+            Divider()
+            Button("Dismiss") { service.dismiss(session) }
+        }
+    }
+
+    private var background: Color {
+        switch session.state {
+        case .needsYou: return Color.orange.opacity(0.16)
+        case .working: return Color.primary.opacity(0.08)
+        case .done: return Color.primary.opacity(0.05)
+        }
+    }
+
+    private func updateCard() {
+        cardTask?.cancel()
+        let wanted = hovering || hoveringCard
+        cardTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(wanted ? 400 : 250))
+            guard !Task.isCancelled else { return }
+            showCard = hovering || hoveringCard
+        }
+    }
+}
+
+struct AgentCard: View {
+    let session: AgentSession
+    var onClose: (() -> Void)? = nil
+    @ObservedObject private var service = AgentStatusService.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(session.project).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                Spacer()
+                Text("\(session.hostName) · \(agentElapsed(session.firstActivity, now: service.now))")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            HStack(spacing: 6) {
+                AgentStatusIcon(state: session.state, size: 9)
+                Text(agentStateLabel(session.state)).font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(session.state == .needsYou ? Color.orange : Color.secondary)
+            }
+            if !session.detail.isEmpty {
+                Text(MessageBubble.markdown(session.detail))
+                    .font(.system(size: 12))
+                    .lineLimit(6)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+            }
+            HStack(spacing: 6) {
+                Button("Open session") {
+                    onClose?()
+                    service.open(session)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(claudeClay)
+                Button("Dismiss") {
+                    onClose?()
+                    service.dismiss(session)
+                }
+                .buttonStyle(.bordered)
+            }
+            .controlSize(.small)
+        }
+        .padding(12)
+        .frame(width: 300)
+    }
+}
+
+// MARK: - C · Agent inbox
+
+struct InboxButton: View {
+    @ObservedObject private var service = AgentStatusService.shared
+    @State private var showList = false
+
+    var body: some View {
+        let count = service.needsYouCount
+        Button { showList.toggle() } label: {
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "tray")
+                    .font(.system(size: 14, weight: .medium))
+                    .frame(width: 32, height: 26)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(showList ? 0.14 : 0.06)))
+                if count > 0 && !service.isMuted {
+                    Text("\(count)")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.black)
+                        .frame(minWidth: 14, minHeight: 14)
+                        .background(Circle().fill(Color.orange))
+                        .offset(x: 4, y: -3)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(count > 0 ? "\(count) agent\(count == 1 ? "" : "s") waiting for you" : "Agents")
+        .accessibilityLabel(count > 0 ? "Agents, \(count) waiting for you" : "Agents")
+        .popover(isPresented: $showList, arrowEdge: .top) { InboxListView(onOpen: { showList = false }) }
+        .onAppear { service.start() }
+    }
+}
+
+struct InboxListView: View {
+    var onOpen: (() -> Void)? = nil
+    @ObservedObject private var service = AgentStatusService.shared
+    @State private var showDone = false
+
+    var body: some View {
+        let waiting = service.list(.needsYou)
+        let working = service.list(.working)
+        let done = service.list(.done)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("Agents").font(.system(size: 14, weight: .semibold))
+                Spacer()
+                if service.isMuted {
+                    Button("Unmute") { service.mute(for: 0) }.controlSize(.small)
+                } else {
+                    Button("Mute 1 h") { service.mute(for: 3600) }.controlSize(.small)
+                        .help("Hide the count for an hour; the list still fills")
+                }
+            }
+            .padding(12)
+            Divider()
+            // An explicit height (the popover resizes to it), up to a limit; past that the list scrolls.
+            ScrollView { rows(waiting: waiting, working: working, done: done) }
+                .frame(height: listHeight(waiting: waiting, working: working, done: done))
+        }
+        .frame(width: 380)
+        .onAppear { service.start() }
+    }
+
+    private func rows(waiting: [AgentSession], working: [AgentSession], done: [AgentSession]) -> some View {
+                VStack(alignment: .leading, spacing: 4) {
+                    if waiting.isEmpty && working.isEmpty && done.isEmpty {
+                        emptyState
+                    }
+                    if !waiting.isEmpty {
+                        sectionTitle("NEEDS YOU · \(waiting.count)", color: .orange)
+                        ForEach(waiting) { InboxRow(session: $0, prominent: true, onOpen: onOpen) }
+                    }
+                    if !working.isEmpty {
+                        sectionTitle("WORKING · \(working.count)", color: .secondary)
+                        ForEach(working) { InboxRow(session: $0, prominent: false, onOpen: onOpen) }
+                    }
+                    if !done.isEmpty {
+                        Button { showDone.toggle() } label: {
+                            HStack {
+                                Text("DONE TODAY · \(done.count)")
+                                Spacer()
+                                Text(showDone ? "Hide" : "Show")
+                            }
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+                            .padding(.top, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        if showDone {
+                            ForEach(done) { InboxRow(session: $0, prominent: false, onOpen: onOpen) }
+                        }
+                    }
+                }
+                .padding(10)
+    }
+
+    private func listHeight(waiting: [AgentSession], working: [AgentSession], done: [AgentSession]) -> CGFloat {
+        func rowsHeight(_ rows: [AgentSession]) -> CGFloat {
+            rows.reduce(0) { $0 + ($1.detail.isEmpty ? 42 : 66) + 4 }
+        }
+        if waiting.isEmpty && working.isEmpty && done.isEmpty { return 90 }
+        var height: CGFloat = 20
+        if !waiting.isEmpty { height += 26 + rowsHeight(waiting) }
+        if !working.isEmpty { height += 26 + rowsHeight(working) }
+        if !done.isEmpty { height += 30 + (showDone ? rowsHeight(done) : 0) }
+        return min(height, 460)
+    }
+
+    private var emptyState: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("No agent activity yet today.").font(.system(size: 12, weight: .semibold))
+            if !AgentHookInstaller.status().claude {
+                Text("Install the agent hooks in Settings › Claude so Claude Code and Codex report here.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+            }
+        }
+        .padding(8)
+    }
+
+    private func sectionTitle(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 4)
+            .padding(.top, 8)
+    }
+}
+
+struct InboxRow: View {
+    let session: AgentSession
+    let prominent: Bool
+    var onOpen: (() -> Void)? = nil
+    @ObservedObject private var service = AgentStatusService.shared
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            AgentStatusIcon(state: session.state, size: 9).padding(.top, 3)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text(session.project).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    Text(session.hostName).font(.system(size: 11)).foregroundStyle(.secondary)
+                    Spacer()
+                    Text(agentElapsed(session.stateSince, now: service.now))
+                        .font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                if !session.detail.isEmpty {
+                    Text(MessageBubble.markdown(session.detail)).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(2)
+                }
+            }
+            Button("Open") {
+                onOpen?()
+                service.open(session)
+            }
+            .controlSize(.small)
+            .buttonStyle(.borderedProminent)
+            .tint(prominent ? claudeClay : .gray)
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(prominent ? 0.07 : 0.03)))
+        .contextMenu {
+            Button("Open folder") { service.openFolder(session) }.disabled(session.cwd.isEmpty)
+            Button("Dismiss") { service.dismiss(session) }
+        }
+    }
+}
+
+// MARK: - D · Chats as docked panels
+
+struct PanelChatsBar: View {
+    @ObservedObject private var store = ChatStore.shared
+    @ObservedObject private var panels = ChatPanelManager.shared
+
+    var body: some View {
+        HStack(spacing: 4) {
+            ForEach(store.panelChats) { chat in
+                PanelChip(chat: chat, isOpen: panels.openIDs.contains(chat.id))
+            }
+            Button {
+                let chat = store.newPanelChat()
+                panels.show(chat)
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 26, height: 24)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.08)))
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("New chat")
+            .accessibilityLabel("New chat")
+        }
+    }
+}
+
+struct PanelChip: View {
+    @ObservedObject var chat: ChatSession
+    let isOpen: Bool
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if chat.isStreaming { ProgressView().controlSize(.mini) }
+            Text(chat.title)
+                .font(.system(size: 12, weight: isOpen ? .semibold : .regular))
+                .lineLimit(1)
+                .frame(maxWidth: 120)
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 24)
+        .background(RoundedRectangle(cornerRadius: 6).fill(isOpen ? claudeClay.opacity(0.2) : Color.primary.opacity(0.08)))
+        .overlay(alignment: .bottom) {
+            Capsule().fill(isOpen ? claudeClay : Color.clear).frame(width: 16, height: 2)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { rename() }
+        .onTapGesture { ChatPanelManager.shared.toggle(chat) }
+        .help("\(chat.title) — click to open or minimize, double-click to rename")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(chat.title)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction { ChatPanelManager.shared.toggle(chat) }
+        .contextMenu {
+            Button(isOpen ? "Minimize" : "Open") { ChatPanelManager.shared.toggle(chat) }
+            Button("Rename…") { rename() }
+            Button("Open in a window") { ChatPanelManager.shared.popOut(chat) }
+            Button("Continue in Claude Code") { chat.continueInClaudeCode() }
+                .disabled(chat.claudeSessionID == nil)
+            Divider()
+            Button("Delete chat") {
+                ChatPanelManager.shared.remove(chat)
+                ChatStore.shared.delete(chat)
+            }
+        }
+    }
+
+    private func rename() {
+        let alert = NSAlert()
+        alert.messageText = "Rename chat"
+        alert.addButton(withTitle: "Rename")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.stringValue = chat.title
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            ChatStore.shared.rename(chat, to: field.stringValue)
+        }
+    }
+}
+
+// MARK: - E · Command bar
+
+struct CommandFieldButton: View {
+    @ObservedObject private var ui = ClaudeUI.shared
+
+    var body: some View {
+        Button { ui.toggleCommand() } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "sparkle").font(.system(size: 10, weight: .bold)).foregroundStyle(claudeClay)
+                Text("Ask or do…").font(.system(size: 12)).foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                Text("⌘⇧Space").font(.system(size: 10)).foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10)
+            .frame(width: 220, height: 24)
+            .background(Capsule().fill(Color.primary.opacity(0.06)))
+            .overlay(Capsule().stroke(claudeClay.opacity(ui.commandPresented ? 0.9 : 0.45), lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .help("Ask Claude, open an app, or start a Claude Code task (⌘⇧Space)")
+        .popover(isPresented: $ui.commandPresented, arrowEdge: .top) {
+            CommandPopover(chat: ui.commandChat)
+        }
+    }
+}
+
+enum CommandChoice: Identifiable {
+    case task(URL)
+    case answer
+    case app(InstalledApp)
+    case settings
+
+    var id: String {
+        switch self {
+        case .task(let url): return "task:\(url.path)"
+        case .answer: return "answer"
+        case .app(let app): return "app:\(app.id)"
+        case .settings: return "settings"
+        }
+    }
+}
+
+struct CommandPopover: View {
+    @ObservedObject var chat: ChatSession
+    @ObservedObject private var projects = ProjectFinder.shared
+    @ObservedObject private var apps = InstalledAppsService.shared
+    @State private var text = ""
+    @State private var chosenProject: URL?
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        let choices = Self.choices(for: text, chosenProject: chosenProject, projects: projects, apps: apps.apps)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "sparkle").foregroundStyle(claudeClay)
+                TextField("Ask or do…", text: $text)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 14))
+                    .focused($focused)
+                    .onSubmit { if let first = choices.first { run(first) } }
+                // ⌘↵ always answers here.
+                Button("") { run(.answer) }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+            }
+            .padding(12)
+            Divider()
+            if !chat.messages.isEmpty && (text.isEmpty || chat.isStreaming) {
+                ChatTranscript(chat: chat, placeholder: "")
+                    .frame(height: 260)
+            } else if choices.isEmpty {
+                Text("Type a question, an app to open, or a task for Claude Code (name the project).")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                    .padding(12)
+            } else {
+                VStack(spacing: 2) {
+                    ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
+                        choiceRow(choice, isFirst: index == 0)
+                    }
+                }
+                .padding(6)
+                if choices.contains(where: { if case .task = $0 { return true } else { return false } }) {
+                    projectPicker(current: Self.taskProject(in: choices))
+                }
+            }
+        }
+        .frame(width: 400)
+        .onAppear {
+            focused = true
+            projects.refresh()
+            if apps.apps.isEmpty { apps.refresh() }
+        }
+        .onExitCommand { ClaudeUI.shared.commandPresented = false }
+    }
+
+    private func choiceRow(_ choice: CommandChoice, isFirst: Bool) -> some View {
+        Button { run(choice) } label: {
+            HStack(spacing: 10) {
+                Image(systemName: Self.symbol(choice)).frame(width: 18)
+                    .foregroundStyle(isFirst ? claudeClay : Color.secondary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(Self.title(choice)).font(.system(size: 13, weight: isFirst ? .semibold : .regular))
+                    Text(Self.subtitle(choice)).font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if isFirst {
+                    Text("↵").font(.system(size: 11)).foregroundStyle(.secondary)
+                } else if case .answer = choice {
+                    Text("⌘↵").font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 8).fill(isFirst ? claudeClay.opacity(0.14) : Color.clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func projectPicker(current: URL?) -> some View {
+        HStack(spacing: 6) {
+            Text("Project:").font(.system(size: 11)).foregroundStyle(.secondary)
+            Menu(current?.lastPathComponent ?? "Choose") {
+                ForEach(projects.candidates, id: \.path) { url in
+                    Button(url.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")) { chosenProject = url }
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .font(.system(size: 11))
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
+    }
+
+    private func run(_ choice: CommandChoice) {
+        let prompt = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prompt.isEmpty else { return }
+        switch choice {
+        case .answer:
+            text = ""
+            chat.send(prompt)
+        case .task(let url):
+            AgentTaskRunner.run(prompt: prompt, in: url)
+            ClaudeUI.shared.commandPresented = false
+        case .app(let app):
+            InstalledAppsService.shared.launch(app)
+            ClaudeUI.shared.commandPresented = false
+        case .settings:
+            ClaudeUI.shared.commandPresented = false
+            SettingsHelper.shared.requestOpenSettings()
+        }
+    }
+
+    // MARK: Choosing
+
+    static func taskProject(in choices: [CommandChoice]) -> URL? {
+        for choice in choices { if case .task(let url) = choice { return url } }
+        return nil
+    }
+
+    static func choices(for raw: String, chosenProject: URL?, projects: ProjectFinder, apps: [InstalledApp]) -> [CommandChoice] {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return [] }
+        let lower = text.lowercased()
+        let openVerbs = ["open ", "launch ", "abrir ", "abre "]
+        let wantsOpen = openVerbs.contains { lower.hasPrefix($0) }
+        let app = matchApp(lower, wantsOpen: wantsOpen, apps: apps)
+        let matched = chosenProject ?? projects.match(lower)
+
+        var result: [CommandChoice] = []
+        if wantsOpen, let app { result.append(.app(app)) }
+        if let matched { result.append(.task(matched)) }
+        result.append(.answer)
+        if matched == nil, let fallback = projects.defaultProject { result.append(.task(fallback)) }
+        if !wantsOpen, let app { result.append(.app(app)) }
+        if lower.contains("setting") || lower.contains("ajuste") || lower.contains("windock") { result.append(.settings) }
+        return Array(result.prefix(4))
+    }
+
+    static func matchApp(_ lower: String, wantsOpen: Bool, apps: [InstalledApp]) -> InstalledApp? {
+        if wantsOpen, let space = lower.firstIndex(of: " ") {
+            let rest = lower[lower.index(after: space)...].trimmingCharacters(in: .whitespaces)
+            if !rest.isEmpty, let app = apps.first(where: { $0.name.lowercased().hasPrefix(rest) }) { return app }
+        }
+        return apps.filter { $0.name.count >= 4 && lower.contains($0.name.lowercased()) }
+            .max { $0.name.count < $1.name.count }
+    }
+
+    static func symbol(_ choice: CommandChoice) -> String {
+        switch choice {
+        case .task: return "terminal"
+        case .answer: return "text.bubble"
+        case .app: return "app"
+        case .settings: return "gearshape"
+        }
+    }
+
+    static func title(_ choice: CommandChoice) -> String {
+        switch choice {
+        case .task(let url): return "Run in \(url.lastPathComponent) with Claude Code"
+        case .answer: return "Answer here"
+        case .app(let app): return "Open \(app.name)"
+        case .settings: return "Open WinDock settings"
+        }
+    }
+
+    static func subtitle(_ choice: CommandChoice) -> String {
+        switch choice {
+        case .task: return "Starts an agent task in the background; it shows up as a chip"
+        case .answer: return "Quick reply in this popover"
+        case .app: return "App match"
+        case .settings: return "Settings match"
+        }
+    }
+}
+
+/// Projects the command bar can run tasks in: folders of recent agent sessions, then git repos under ~/Work.
+@MainActor
+final class ProjectFinder: ObservableObject {
+    static let shared = ProjectFinder()
+    @Published private(set) var repos: [URL] = []
+    private var scanning = false
+
+    func refresh() {
+        guard !scanning else { return }
+        scanning = true
+        Task.detached(priority: .utility) {
+            let found = Self.scanRepos()
+            await MainActor.run {
+                self.repos = found
+                self.scanning = false
+            }
+        }
+    }
+
+    var recent: [URL] {
+        let chats = ClaudeCLI.chatsDir.path
+        let home = NSHomeDirectory()
+        var seen = Set<String>()
+        return AgentStatusService.shared.sessions.values
+            .sorted { $0.updatedAt > $1.updatedAt }
+            .map(\.cwd)
+            .filter { !$0.isEmpty && $0 != home && !$0.hasPrefix(chats) && seen.insert($0).inserted }
+            .filter { FileManager.default.fileExists(atPath: $0) }
+            .map { URL(fileURLWithPath: $0) }
+    }
+
+    var candidates: [URL] {
+        var seen = Set<String>()
+        return (recent + repos).filter { seen.insert($0.standardizedFileURL.path).inserted }
+    }
+
+    var defaultProject: URL? { candidates.first }
+
+    /// A project whose folder name appears in the text ("win-dock", "windock", "sat taxes").
+    func match(_ lower: String) -> URL? {
+        let squashed = Self.squash(lower)
+        return candidates
+            .filter { url in
+                let name = Self.squash(url.lastPathComponent.lowercased())
+                return name.count >= 3 && squashed.contains(name)
+            }
+            .max { $0.lastPathComponent.count < $1.lastPathComponent.count }
+    }
+
+    nonisolated static func squash(_ s: String) -> String {
+        String(s.filter { $0.isLetter || $0.isNumber })
+    }
+
+    nonisolated static func scanRepos() -> [URL] {
+        let fm = FileManager.default
+        let work = fm.homeDirectoryForCurrentUser.appendingPathComponent("Work")
+        var found: [URL] = []
+        func children(_ url: URL) -> [URL] {
+            ((try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: [.isDirectoryKey],
+                                          options: [.skipsHiddenFiles])) ?? [])
+                .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+        }
+        for level1 in children(work) {
+            if fm.fileExists(atPath: level1.appendingPathComponent(".git").path) { found.append(level1); continue }
+            for level2 in children(level1) where fm.fileExists(atPath: level2.appendingPathComponent(".git").path) {
+                found.append(level2)
+            }
+        }
+        return found.sorted { $0.lastPathComponent.lowercased() < $1.lastPathComponent.lowercased() }
+    }
+}
+
+/// Starts a headless Claude Code task (`claude -p`) in a project, for the command bar.
+/// It runs with the user's own Claude Code settings; its hook events turn it into a chip.
+enum AgentTaskRunner {
+    @MainActor
+    static func run(prompt: String, in directory: URL) {
+        guard let binary = ClaudeCLI.binaryPath else {
+            AppLogger.shared.error("Command bar: no claude binary found")
+            return
+        }
+        let sessionID = UUID().uuidString.lowercased()
+        let outputURL = ClaudeCLI.tasksDir.appendingPathComponent("\(sessionID).json")
+        FileManager.default.createFile(atPath: outputURL.path, contents: nil)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = ["-p", prompt, "--session-id", sessionID, "--output-format", "json"]
+        process.currentDirectoryURL = directory
+        process.environment = ClaudeCLI.environment(chat: false)
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle(forWritingAtPath: outputURL.path)
+        let errors = Pipe()
+        process.standardError = errors
+        process.terminationHandler = { finished in
+            let stderr = String(data: errors.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            var detail = "Finished"
+            if let data = try? Data(contentsOf: outputURL),
+               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let result = object["result"] as? String, !result.isEmpty {
+                detail = String(result.prefix(300))
+            }
+            if finished.terminationStatus != 0 {
+                let reason = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                detail = "Failed: " + (reason.isEmpty ? "exit status \(finished.terminationStatus)" : String(reason.suffix(240)))
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                MainActor.assumeIsolated {
+                    AgentStatusService.shared.markTaskEnded(sessionID: sessionID, detail: detail)
+                }
+            }
+        }
+        AgentStatusService.shared.start()
+        do {
+            try process.run()
+            AgentStatusService.shared.addPendingTask(sessionID: sessionID, cwd: directory.path, prompt: prompt)
+            AppLogger.shared.info("Command bar task \(sessionID) started in \(directory.path)")
+        } catch {
+            AppLogger.shared.error("Command bar task failed to start", error: error)
+        }
+    }
+}

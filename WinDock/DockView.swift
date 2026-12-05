@@ -125,7 +125,9 @@ struct DockView: View {
                     Spacer()
                 }
                 
-                // Right side - System tray
+                // Right side - Claude section (Settings › Claude), then the system tray
+                ClaudeSectionView()
+                    .padding(.trailing, 8)
                 SystemTrayView()
                     .padding(.trailing, 8)
             }

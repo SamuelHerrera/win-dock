@@ -1,0 +1,396 @@
+import Foundation
+import AppKit
+import Combine
+
+enum AgentKind: String { case claude, codex }
+
+enum AgentState: Int, Comparable {
+    case needsYou, working, done
+    static func < (a: AgentState, b: AgentState) -> Bool { a.rawValue < b.rawValue }
+}
+
+/// One Claude Code or Codex session, as seen through the hook events.
+struct AgentSession: Identifiable, Equatable {
+    let id: String
+    let agent: AgentKind
+    let sessionID: String
+    var cwd: String = ""
+    var hostBundleID: String?
+    var hostSessionID: String?
+    var pid: Int32?
+    var state: AgentState = .done
+    var detail: String = ""
+    /// False until the user has prompted it: an idle session that was only opened is not shown.
+    var hasActivity = false
+    var firstActivity: Date
+    var updatedAt: Date
+    var stateSince: Date
+
+    var project: String {
+        cwd.isEmpty ? String(sessionID.prefix(8)) : URL(fileURLWithPath: cwd).lastPathComponent
+    }
+
+    var hostName: String {
+        switch hostBundleID {
+        case "com.anthropic.claudefordesktop": return "Claude app"
+        case "com.openai.codex": return "Codex app"
+        case "com.mitchellh.ghostty": return "Ghostty"
+        case "com.apple.Terminal": return "Terminal"
+        case Bundle.main.bundleIdentifier: return "WinDock task"
+        default: return agent == .codex ? "Codex" : "Claude Code"
+        }
+    }
+}
+
+/// One line of agents/events.jsonl, as written by the windock-agent-hook script.
+struct AgentEvent: Decodable {
+    var agent: String?
+    var host: String?
+    var hostSession: String?
+    var pid: String?
+    var ts: Double?
+    var session: String?
+    var cwd: String?
+    var event: String?
+    var ntype: String?
+    var message: String?
+    var tool: String?
+    var question: String?
+    var last: String?
+    var asks: Bool?
+    var prompt: String?
+    var transcript: String?
+}
+
+/// Follows agents/events.jsonl on a background queue and hands new events to the main actor.
+final class AgentEventReader: @unchecked Sendable {
+    private let url: URL
+    private let queue = DispatchQueue(label: "windock.agent-events")
+    private var source: DispatchSourceFileSystemObject?
+    private var offset: UInt64 = 0
+    private var remainder = Data()
+    private let onEvents: ([AgentEvent]) -> Void
+
+    init(url: URL, onEvents: @escaping ([AgentEvent]) -> Void) {
+        self.url = url
+        self.onEvents = onEvents
+    }
+
+    func start() {
+        queue.async {
+            if !FileManager.default.fileExists(atPath: self.url.path) {
+                FileManager.default.createFile(atPath: self.url.path, contents: nil)
+            }
+            self.readNew()
+            self.watch()
+        }
+    }
+
+    private func watch() {
+        source?.cancel()
+        let fd = open(url.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+        let src = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd,
+                                                           eventMask: [.write, .extend, .delete, .rename],
+                                                           queue: queue)
+        src.setEventHandler { [weak self, weak src] in
+            guard let self, let src else { return }
+            if src.data.contains(.delete) || src.data.contains(.rename) {
+                // The file was replaced: start over on the new one.
+                self.offset = 0
+                self.remainder = Data()
+                self.queue.asyncAfter(deadline: .now() + 0.5) {
+                    if !FileManager.default.fileExists(atPath: self.url.path) {
+                        FileManager.default.createFile(atPath: self.url.path, contents: nil)
+                    }
+                    self.readNew()
+                    self.watch()
+                }
+                return
+            }
+            self.readNew()
+        }
+        src.setCancelHandler { close(fd) }
+        src.resume()
+        source = src
+    }
+
+    private func readNew() {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+        defer { try? handle.close() }
+        let size = (try? handle.seekToEnd()) ?? 0
+        if size < offset {
+            offset = 0
+            remainder = Data()
+        }
+        try? handle.seek(toOffset: offset)
+        let data = handle.readDataToEndOfFile()
+        offset += UInt64(data.count)
+        let buffer = remainder + data
+        guard let lastNewline = buffer.lastIndex(of: 0x0A) else {
+            remainder = buffer
+            return
+        }
+        remainder = Data(buffer[buffer.index(after: lastNewline)...])
+        let decoder = JSONDecoder()
+        var events: [AgentEvent] = buffer[..<lastNewline].split(separator: 0x0A).compactMap {
+            try? decoder.decode(AgentEvent.self, from: Data($0))
+        }
+        for index in events.indices where events[index].event == "Stop" && (events[index].last ?? "").isEmpty {
+            if let text = Self.lastAssistantText(transcriptPath: events[index].transcript ?? "") {
+                events[index].last = String(text.prefix(300))
+                events[index].asks = text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?")
+            }
+        }
+        // Keep the log small: everything up to here is applied, so start it over.
+        if offset > 2_000_000 && remainder.isEmpty {
+            truncate(url.path, 0)
+            offset = 0
+        }
+        if !events.isEmpty { onEvents(events) }
+    }
+
+    /// The last assistant text in a Claude Code transcript (only its tail is read).
+    static func lastAssistantText(transcriptPath: String) -> String? {
+        guard !transcriptPath.isEmpty, let handle = FileHandle(forReadingAtPath: transcriptPath) else { return nil }
+        defer { try? handle.close() }
+        let size = (try? handle.seekToEnd()) ?? 0
+        try? handle.seek(toOffset: size > 262_144 ? size - 262_144 : 0)
+        let data = handle.readDataToEndOfFile()
+        for line in data.split(separator: 0x0A).reversed() {
+            guard let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  object["type"] as? String == "assistant",
+                  let message = object["message"] as? [String: Any],
+                  let content = message["content"] as? [[String: Any]] else { continue }
+            let text = content.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
+                .joined(separator: "\n")
+            if !text.isEmpty { return text }
+        }
+        return nil
+    }
+}
+
+/// What every Claude Code / Codex session is doing, built from the hook events.
+@MainActor
+final class AgentStatusService: ObservableObject {
+    static let shared = AgentStatusService()
+
+    /// Finished sessions stay on the taskbar this long.
+    static let doneChipLifetime: TimeInterval = 600
+    /// A "working" session that has said nothing for this long is treated as gone.
+    static let staleWorking: TimeInterval = 3 * 3600
+
+    @Published private(set) var sessions: [String: AgentSession] = [:]
+    @Published private(set) var now = Date()
+    @Published var mutedUntil: Date? {
+        didSet { UserDefaults.standard.set(mutedUntil?.timeIntervalSince1970, forKey: "agentInboxMutedUntil") }
+    }
+
+    private var dismissedAt: [String: Date] = [:]
+    private var reader: AgentEventReader?
+    private var tickTask: Task<Void, Never>?
+
+    private init() {
+        let muted = UserDefaults.standard.double(forKey: "agentInboxMutedUntil")
+        mutedUntil = muted > Date().timeIntervalSince1970 ? Date(timeIntervalSince1970: muted) : nil
+    }
+
+    func start() {
+        guard reader == nil else { return }
+        let url = ClaudeCLI.agentsDir.appendingPathComponent("events.jsonl")
+        reader = AgentEventReader(url: url) { events in
+            Task { @MainActor in AgentStatusService.shared.apply(events) }
+        }
+        reader?.start()
+        AppLogger.shared.info("AgentStatusService watching \(url.path)")
+    }
+
+    // MARK: Views
+
+    private func isVisible(_ s: AgentSession) -> Bool {
+        guard s.hasActivity else { return false }
+        if let dismissed = dismissedAt[s.id], s.updatedAt <= dismissed { return false }
+        return true
+    }
+
+    /// Taskbar chips (B, E): waiting, working, and recently finished sessions, in a stable order.
+    var chips: [AgentSession] {
+        sessions.values.filter { s in
+            guard isVisible(s) else { return false }
+            return s.state != .done || now.timeIntervalSince(s.stateSince) < Self.doneChipLifetime
+        }
+        .sorted { $0.firstActivity < $1.firstActivity }
+    }
+
+    func list(_ state: AgentState) -> [AgentSession] {
+        sessions.values.filter { s in
+            guard isVisible(s), s.state == state else { return false }
+            return state != .done || Calendar.current.isDateInToday(s.stateSince)
+        }
+        .sorted { $0.stateSince > $1.stateSince }
+    }
+
+    var needsYouCount: Int { list(.needsYou).count }
+    var isMuted: Bool { (mutedUntil ?? .distantPast) > now }
+
+    // MARK: Actions
+
+    func open(_ session: AgentSession) {
+        ClaudeCLI.open(session)
+        if session.state == .done { dismiss(session) }
+    }
+
+    func dismiss(_ session: AgentSession) {
+        dismissedAt[session.id] = Date()
+        objectWillChange.send()
+    }
+
+    func openFolder(_ session: AgentSession) {
+        guard !session.cwd.isEmpty else { return }
+        NSWorkspace.shared.open(URL(fileURLWithPath: session.cwd))
+    }
+
+    func mute(for interval: TimeInterval) {
+        mutedUntil = interval > 0 ? Date().addingTimeInterval(interval) : nil
+        scheduleTick()
+    }
+
+    /// A headless task WinDock just started (E): shown at once, before its first hook event arrives.
+    func addPendingTask(sessionID: String, cwd: String, prompt: String) {
+        let id = "claude:\(sessionID)"
+        let date = Date()
+        var s = AgentSession(id: id, agent: .claude, sessionID: sessionID,
+                             firstActivity: date, updatedAt: date, stateSince: date)
+        s.cwd = cwd
+        s.hostBundleID = Bundle.main.bundleIdentifier
+        s.state = .working
+        s.detail = prompt
+        s.hasActivity = true
+        sessions[id] = s
+        scheduleTick()
+    }
+
+    /// A headless task whose process ended without a Stop event (it failed to start, or was killed).
+    func markTaskEnded(sessionID: String, detail: String) {
+        let id = "claude:\(sessionID)"
+        guard var s = sessions[id], s.state == .working else { return }
+        s.state = .done
+        s.detail = detail
+        s.stateSince = Date()
+        s.updatedAt = Date()
+        sessions[id] = s
+        scheduleTick()
+    }
+
+    // MARK: Events
+
+    private func apply(_ events: [AgentEvent]) {
+        let cutoff = Date().addingTimeInterval(-24 * 3600)
+        for event in events {
+            guard let sessionID = event.session, !sessionID.isEmpty else { continue }
+            let date = event.ts.map { Date(timeIntervalSince1970: $0) } ?? Date()
+            guard date > cutoff else { continue }
+            let agent = AgentKind(rawValue: event.agent ?? "") ?? .claude
+            let id = "\(agent.rawValue):\(sessionID)"
+            let kind = event.event ?? ""
+
+            if kind == "SessionEnd" {
+                // Keep what a finished session said (a one-shot `claude -p` ends right after answering);
+                // nobody can answer an ended session, so it counts as done. Idle ones just go.
+                if var ended = sessions[id], ended.hasActivity {
+                    if ended.state != .done { ended.stateSince = date }
+                    ended.state = .done
+                    ended.updatedAt = max(ended.updatedAt, date)
+                    ended.pid = nil
+                    sessions[id] = ended
+                } else {
+                    sessions[id] = nil
+                }
+                continue
+            }
+            var s = sessions[id] ?? AgentSession(id: id, agent: agent, sessionID: sessionID,
+                                                 firstActivity: date, updatedAt: date, stateSince: date)
+            if let cwd = event.cwd, !cwd.isEmpty { s.cwd = cwd }
+            if let host = event.host, !host.isEmpty { s.hostBundleID = host }
+            if let hostSession = event.hostSession, !hostSession.isEmpty { s.hostSessionID = hostSession }
+            if let pid = event.pid.flatMap({ Int32($0) }) { s.pid = pid }
+            s.updatedAt = max(s.updatedAt, date)
+
+            func set(_ state: AgentState, _ detail: String?) {
+                if !s.hasActivity {
+                    s.hasActivity = true
+                    s.firstActivity = date
+                }
+                if s.state != state { s.stateSince = date }
+                s.state = state
+                if let detail, !detail.isEmpty { s.detail = detail }
+            }
+
+            switch kind {
+            case "UserPromptSubmit":
+                set(.working, event.prompt)
+            case "PreToolUse":
+                let question = event.question ?? ""
+                set(.needsYou, event.tool == "ExitPlanMode" ? "Plan ready for your review" : question)
+            case "PermissionRequest":
+                set(.needsYou, "Wants to use \(event.tool ?? "a tool")")
+            case "Notification":
+                let type = event.ntype ?? ""
+                if type == "permission_prompt" || type == "elicitation_dialog" {
+                    set(.needsYou, event.message)
+                }
+            case "PostToolUse":
+                // A tool just ran: the agent is working again (after an approval, or a session that was
+                // already running before WinDock started watching).
+                if s.state != .working || !s.hasActivity { set(.working, nil) }
+            case "Stop":
+                let last = event.last ?? ""
+                let asks = event.asks == true || (last.count < 300 && Self.endsWithQuestion(last))
+                set(asks ? .needsYou : .done, last.isEmpty ? "Finished" : last)
+            default:
+                break // SessionStart: metadata only, the session shows once it does something.
+            }
+            sessions[id] = s
+        }
+        prune()
+        scheduleTick()
+    }
+
+    /// "Which one?", "**Which one?**", "¿Cuál prefieres?" — ignoring Markdown and quotes after the mark.
+    nonisolated static func endsWithQuestion(_ text: String) -> Bool {
+        let trailing = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "*_`)]\"'»"))
+        return text.trimmingCharacters(in: trailing).hasSuffix("?")
+    }
+
+    private func prune() {
+        let date = Date()
+        for (id, s) in sessions {
+            let age = date.timeIntervalSince(s.updatedAt)
+            let deadProcess = s.pid.map { kill($0, 0) == -1 && errno == ESRCH } ?? false
+            if s.state == .working && (age > Self.staleWorking || (deadProcess && age > 60)) {
+                sessions[id] = nil
+            } else if age > 24 * 3600 {
+                sessions[id] = nil
+            }
+        }
+    }
+
+    /// Refreshes `now` when the next finished chip should fade or the mute ends, instead of polling.
+    private func scheduleTick() {
+        now = Date()
+        tickTask?.cancel()
+        var next: Date?
+        for s in sessions.values where s.state == .done && isVisible(s) {
+            let expiry = s.stateSince.addingTimeInterval(Self.doneChipLifetime)
+            if expiry > now { next = min(next ?? expiry, expiry) }
+        }
+        if let mutedUntil, mutedUntil > now { next = min(next ?? mutedUntil, mutedUntil) }
+        guard let next else { return }
+        tickTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(max(1, next.timeIntervalSinceNow + 0.5)))
+            guard !Task.isCancelled, let self else { return }
+            self.prune()
+            self.scheduleTick()
+        }
+    }
+}
