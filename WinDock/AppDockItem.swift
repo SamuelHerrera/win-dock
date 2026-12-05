@@ -43,7 +43,10 @@ struct AppDockItem: View {
         .background(
             MouseTrackingView(
                 onMouseChange: { isInside in handleMouseTracking(isInside) },
-                onClick: { clickCount in handleClick(clickCount: clickCount) }
+                onClick: { clickCount in handleClick(clickCount: clickCount) },
+                dragPayload: { dragPasteboardItem() },
+                dragImage: app.icon,
+                onDragChange: { dragging in isDragging = dragging }
             )
         )
         .popover(isPresented: $showWindowPreview, arrowEdge: .top) {
@@ -61,9 +64,8 @@ struct AppDockItem: View {
         .contextMenu {
             AppContextMenuView(app: app, appManager: appManager)
         }
-        .onDrag {
-            createDragProvider()
-        }
+        // No .onDrag: its start distance is AppKit's few points, so a slightly shaky click became a
+        // reorder. The drag starts in TrackingNSView once the pointer moves past dragThreshold.
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: isDragging)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.1), value: isHovering)
         .help(toolTip)
@@ -391,7 +393,7 @@ struct AppDockItem: View {
     }
     
     private func handleClick(clickCount: Int) {
-        // A cancelled drag never posts "DragEnded"; a real click proves the drag is over.
+        // A real click proves no drag is under way.
         isDragging = false
         if clickCount == 2 {
             if app.isRunning {
@@ -461,65 +463,19 @@ struct AppDockItem: View {
         appManager.hideApp(app)
     }
     
-    private func createDragProvider() -> NSItemProvider {
-        isDragging = true
-        
-        let itemProvider = NSItemProvider()
-        
-        // Register the app's bundle identifier as drag data
-        itemProvider.registerDataRepresentation(
-            forTypeIdentifier: "public.plain-text", 
-            visibility: .all
-        ) { completion in
-            let data = self.app.id.data(using: .utf8) ?? Data()
-            completion(data, nil)
-            return nil
+    /// What a reorder drag carries: the app id as plain text, plus the custom app-item JSON.
+    private func dragPasteboardItem() -> NSPasteboardWriting {
+        let item = NSPasteboardItem()
+        item.setString(app.id, forType: .string)
+        let appInfo = [
+            "bundleIdentifier": app.id,
+            "name": app.name,
+            "url": app.url?.absoluteString ?? ""
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: appInfo) {
+            item.setData(data, forType: NSPasteboard.PasteboardType("com.windock.app-item"))
         }
-        
-        // Register app info as a custom type for better drag handling
-        itemProvider.registerDataRepresentation(
-            forTypeIdentifier: "com.windock.app-item",
-            visibility: .all
-        ) { completion in
-            let appInfo = [
-                "bundleIdentifier": self.app.id,
-                "name": self.app.name,
-                "url": self.app.url?.absoluteString ?? ""
-            ]
-            
-            do {
-                let data = try JSONSerialization.data(withJSONObject: appInfo)
-                completion(data, nil)
-            } catch {
-                completion(nil, error)
-            }
-            return nil
-        }
-        
-        // Listen for drag end notification to reset state.
-        // Block-based addObserver returns a token that must be used for removal.
-        var token: NSObjectProtocol?
-        let cleanup: () -> Void = {
-            self.isDragging = false
-            if let t = token {
-                NotificationCenter.default.removeObserver(t)
-                token = nil
-            }
-        }
-        token = NotificationCenter.default.addObserver(
-            forName: NSNotification.Name("DragEnded"),
-            object: nil,
-            queue: .main
-        ) { _ in
-            cleanup()
-        }
-        // Fallback: a cancelled drag (dropped outside any zone) never posts "DragEnded",
-        // so ensure the observer is torn down and state reset regardless.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) {
-            cleanup()
-        }
-
-        return itemProvider
+        return item
     }
 }
 
@@ -528,30 +484,46 @@ struct AppDockItem: View {
 struct MouseTrackingView: NSViewRepresentable {
     let onMouseChange: (Bool) -> Void
     var onClick: ((Int) -> Void)? = nil
-    
+    /// Set to make the view a drag source (dock reordering).
+    var dragPayload: (() -> NSPasteboardWriting)? = nil
+    var dragImage: NSImage? = nil
+    var onDragChange: ((Bool) -> Void)? = nil
+
     func makeNSView(context: Context) -> NSView {
         let view = TrackingNSView()
-        view.onMouseChange = onMouseChange
-        view.onClick = onClick
+        update(view)
         return view
     }
-    
+
     func updateNSView(_ nsView: NSView, context: Context) {
         if let trackingView = nsView as? TrackingNSView {
-            trackingView.onMouseChange = onMouseChange
-            trackingView.onClick = onClick
+            update(trackingView)
         }
+    }
+
+    private func update(_ view: TrackingNSView) {
+        view.onMouseChange = onMouseChange
+        view.onClick = onClick
+        view.dragPayload = dragPayload
+        view.dragImage = dragImage
+        view.onDragChange = onDragChange
     }
 }
 
-class TrackingNSView: NSView {
+class TrackingNSView: NSView, NSDraggingSource {
     var onMouseChange: ((Bool) -> Void)?
     var onClick: ((Int) -> Void)?
+    var dragPayload: (() -> NSPasteboardWriting)?
+    var dragImage: NSImage?
+    var onDragChange: ((Bool) -> Void)?
     private var trackingArea: NSTrackingArea?
     private var clickMonitor: Any?
     /// Where the current press started inside this view; nil when it started elsewhere.
     private var mouseDownLocation: NSPoint?
-    private static let maxClickTravel: CGFloat = 4
+    private var dragStarted = false
+    /// How far (points) the pointer must travel with the button down before a press turns into a
+    /// reorder drag. Anything less is still a click. AppKit's own drag start is only ~3 points.
+    static let dragThreshold: CGFloat = 12
 
     // Never take clicks from the SwiftUI content above this background view.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -561,24 +533,42 @@ class TrackingNSView: NSView {
         super.viewDidMoveToWindow()
         removeClickMonitor()
         guard window != nil else { return }
-        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseUp]) { [weak self] event in
+        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
             self?.handleMouseEvent(event)
             return event
         }
     }
 
-    /// Counts a click only when the press and release both land inside this view without a drag between them.
+    /// Counts a click when the press and release both land inside this view and the pointer stayed
+    /// within dragThreshold; past it, starts a reorder drag instead (when this view is a drag source).
     private func handleMouseEvent(_ event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         let isInside = event.window === window && bounds.contains(point)
-        if event.type == .leftMouseDown {
+        switch event.type {
+        case .leftMouseDown:
             mouseDownLocation = isInside ? point : nil
-            return
+            dragStarted = false
+        case .leftMouseDragged:
+            guard !dragStarted, let downLocation = mouseDownLocation, let dragPayload,
+                  event.window === window,
+                  hypot(point.x - downLocation.x, point.y - downLocation.y) > Self.dragThreshold else { return }
+            dragStarted = true
+            startDrag(payload: dragPayload(), event: event, at: point)
+        default:
+            defer { mouseDownLocation = nil }
+            guard !dragStarted, let onClick, isInside, let downLocation = mouseDownLocation,
+                  hypot(point.x - downLocation.x, point.y - downLocation.y) <= Self.dragThreshold else { return }
+            onClick(event.clickCount)
         }
-        defer { mouseDownLocation = nil }
-        guard let onClick, isInside, let downLocation = mouseDownLocation,
-              hypot(point.x - downLocation.x, point.y - downLocation.y) <= Self.maxClickTravel else { return }
-        onClick(event.clickCount)
+    }
+
+    private func startDrag(payload: NSPasteboardWriting, event: NSEvent, at point: NSPoint) {
+        let item = NSDraggingItem(pasteboardWriter: payload)
+        let side = min(bounds.width, bounds.height) * 0.7
+        let frame = NSRect(x: point.x - side / 2, y: point.y - side / 2, width: side, height: side)
+        item.setDraggingFrame(frame, contents: dragImage)
+        onDragChange?(true)
+        beginDraggingSession(with: [item], event: event, source: self)
     }
 
     private func removeClickMonitor() {
@@ -590,6 +580,20 @@ class TrackingNSView: NSView {
 
     deinit {
         removeClickMonitor()
+    }
+
+    // MARK: NSDraggingSource
+
+    func draggingSession(_ session: NSDraggingSession,
+                         sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        // Reordering only: dropping outside WinDock does nothing and the icon slides back.
+        context == .withinApplication ? [.copy, .move, .generic] : []
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        // The drag loop eats the mouse-up, so clear the press here.
+        mouseDownLocation = nil
+        onDragChange?(false)
     }
     
     override func updateTrackingAreas() {
