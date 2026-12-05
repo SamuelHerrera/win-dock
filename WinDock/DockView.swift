@@ -7,6 +7,8 @@ struct DockView: View {
     @State private var previewWindow: NSWindow?
     @State private var showStartMenu = false
     @State private var dragOverIndex: Int? = nil
+    /// Each app icon's frame in the "dockBar" space, so a drop anywhere on the bar maps to a slot.
+    @State private var iconFrames: [Int: CGRect] = [:]
     @AppStorage("dockPosition") private var dockPosition: DockPosition = .bottom
     @AppStorage("dockSize") private var dockSize: DockSize = .medium
     @AppStorage("centerTaskbarIcons") private var centerTaskbarIcons = true
@@ -128,7 +130,32 @@ struct DockView: View {
                     .padding(.trailing, 8)
             }
             .frame(width: geometry.size.width, height: dockSize.barHeight)
+            .coordinateSpace(name: "dockBar")
+            .onPreferenceChange(DockIconFramesKey.self) { iconFrames = $0 }
+            // One drop target for the whole bar: the slot comes from the pointer position, so
+            // dropping well past the last icon still means "last" (thin per-gap zones missed it).
+            .onDrop(of: DockDropDelegate.types, delegate: DockDropDelegate(
+                appManager: appManager,
+                insertionIndex: { insertionIndex(at: $0) },
+                onDragOver: { dragOverIndex = $0 }
+            ))
+            .onReceive(NotificationCenter.default.publisher(for: TrackingNSView.dragSessionEnded)) { _ in
+                dragOverIndex = nil
+            }
         }
+    }
+
+    /// Slot before the first icon whose centre is past the pointer; past them all, the end.
+    private func insertionIndex(at location: CGPoint) -> Int {
+        let horizontal = dockPosition == .bottom || dockPosition == .top
+        let count = appManager.dockApps.count
+        for index in 0..<count {
+            guard let frame = iconFrames[index] else { continue }
+            if horizontal ? location.x < frame.midX : location.y < frame.midY {
+                return index
+            }
+        }
+        return count
     }
     
     private func showDesktop() {
@@ -163,29 +190,16 @@ struct DockView: View {
                             iconSize: dockSize.iconSize,
                             appManager: appManager
                         )
+                        .background(iconFrameReader(index: index))
                     }
-                    .onDrop(of: ["public.plain-text", "com.windock.app-item"], delegate: DockDropDelegate(
-                        insertionIndex: index,
-                        appManager: appManager,
-                        onDragOver: { isOver in
-                            dragOverIndex = isOver ? index : nil
-                        }
-                    ))
                 }
                 
-                // Final drop zone after all icons
+                // Insertion indicator after the last icon (the drop target is the whole bar)
                 Rectangle()
                     .fill(Color.accentColor)
                     .frame(width: 3, height: 40)
                     .opacity(dragOverIndex == appManager.dockApps.count ? 0.8 : 0.0)
                     .animation(.easeInOut(duration: 0.15), value: dragOverIndex)
-                    .onDrop(of: ["public.plain-text", "com.windock.app-item"], delegate: DockDropDelegate(
-                        insertionIndex: appManager.dockApps.count,
-                        appManager: appManager,
-                        onDragOver: { isOver in
-                            dragOverIndex = isOver ? appManager.dockApps.count : nil
-                        }
-                    ))
             }
         } else {
             VStack(spacing: 2) {
@@ -203,60 +217,65 @@ struct DockView: View {
                             iconSize: dockSize.iconSize,
                             appManager: appManager
                         )
+                        .background(iconFrameReader(index: index))
                     }
-                    .onDrop(of: ["public.plain-text", "com.windock.app-item"], delegate: DockDropDelegate(
-                        insertionIndex: index,
-                        appManager: appManager,
-                        onDragOver: { isOver in
-                            dragOverIndex = isOver ? index : nil
-                        }
-                    ))
                 }
                 
-                // Final drop zone after all icons
+                // Insertion indicator after the last icon (the drop target is the whole bar)
                 Rectangle()
                     .fill(Color.accentColor)
                     .frame(width: 40, height: 3)
                     .opacity(dragOverIndex == appManager.dockApps.count ? 0.8 : 0.0)
                     .animation(.easeInOut(duration: 0.15), value: dragOverIndex)
-                    .onDrop(of: ["public.plain-text", "com.windock.app-item"], delegate: DockDropDelegate(
-                        insertionIndex: appManager.dockApps.count,
-                        appManager: appManager,
-                        onDragOver: { isOver in
-                            dragOverIndex = isOver ? appManager.dockApps.count : nil
-                        }
-                    ))
             }
         }
     }
 }
 
-// Drop delegate for handling insertions between icons
+struct DockIconFramesKey: PreferenceKey {
+    static var defaultValue: [Int: CGRect] = [:]
+    static func reduce(value: inout [Int: CGRect], nextValue: () -> [Int: CGRect]) {
+        value.merge(nextValue()) { $1 }
+    }
+}
+
+extension DockView {
+    fileprivate func iconFrameReader(index: Int) -> some View {
+        GeometryReader { proxy in
+            Color.clear.preference(key: DockIconFramesKey.self,
+                                   value: [index: proxy.frame(in: .named("dockBar"))])
+        }
+    }
+}
+
+/// Drop delegate for the whole taskbar: reorders the dragged app into the slot under the pointer.
 struct DockDropDelegate: DropDelegate {
-    let insertionIndex: Int
+    static let types = ["public.plain-text", "com.windock.app-item"]
+
     let appManager: AppManager
-    let onDragOver: (Bool) -> Void
-    
+    let insertionIndex: (CGPoint) -> Int
+    let onDragOver: (Int?) -> Void
+
     func validateDrop(info: DropInfo) -> Bool {
-        // Check if the drop info contains compatible items
-        let hasCompatibleItem = info.hasItemsConforming(to: ["public.plain-text", "com.windock.app-item"])
-        AppLogger.shared.info("Validating drop - has compatible item: \(hasCompatibleItem)")
-        return hasCompatibleItem
+        info.hasItemsConforming(to: Self.types)
     }
-    
+
     func dropEntered(info: DropInfo) {
-        onDragOver(true)
+        onDragOver(insertionIndex(info.location))
     }
-    
+
+    func dropUpdated(info: DropInfo) -> DropProposal? {
+        onDragOver(insertionIndex(info.location))
+        return DropProposal(operation: .move)
+    }
+
     func dropExited(info: DropInfo) {
-        onDragOver(false)
+        onDragOver(nil)
     }
-    
+
     func performDrop(info: DropInfo) -> Bool {
-        onDragOver(false)
-        
-        // Notify that drag has ended
-        NotificationCenter.default.post(name: NSNotification.Name("DragEnded"), object: nil)
+        let targetIndex = insertionIndex(info.location)
+        onDragOver(nil)
         
         // Try custom app-item type first for more reliable data
         let providers = info.itemProviders(for: ["com.windock.app-item", "public.plain-text"])
@@ -283,7 +302,7 @@ struct DockDropDelegate: DropDelegate {
                 }
                 
                 AppLogger.shared.info("Processing drop for bundle identifier from app-item: \(bundleIdentifier)")
-                self.processDrop(bundleIdentifier: bundleIdentifier)
+                self.processDrop(bundleIdentifier: bundleIdentifier, insertionIndex: targetIndex)
             }
         } else if provider.hasItemConformingToTypeIdentifier("public.plain-text") {
             AppLogger.shared.info("Loading item with public.plain-text type")
@@ -301,14 +320,14 @@ struct DockDropDelegate: DropDelegate {
                 }
                 
                 AppLogger.shared.info("Processing drop for bundle identifier from plain-text: \(bundleIdentifier)")
-                self.processDrop(bundleIdentifier: bundleIdentifier)
+                self.processDrop(bundleIdentifier: bundleIdentifier, insertionIndex: targetIndex)
             }
         }
         
         return true
     }
     
-    private func processDrop(bundleIdentifier: String) {
+    private func processDrop(bundleIdentifier: String, insertionIndex: Int) {
         DispatchQueue.main.async {
             let currentApps = self.appManager.dockApps
             guard let draggedApp = currentApps.first(where: { $0.id == bundleIdentifier }) else {
@@ -322,15 +341,15 @@ struct DockDropDelegate: DropDelegate {
                 return
             }
             
-            guard fromIndex != self.insertionIndex else {
+            guard fromIndex != insertionIndex else {
                 AppLogger.shared.info("Drop at same position, ignoring")
                 return
             }
             
-            AppLogger.shared.info("Moving app from index \(fromIndex) to insertion index \(self.insertionIndex)")
+            AppLogger.shared.info("Moving app from index \(fromIndex) to insertion index \(insertionIndex)")
 
             // Pass the raw insertion index; moveApp applies the single off-by-one adjustment.
-            self.appManager.moveApp(from: fromIndex, to: self.insertionIndex)
+            self.appManager.moveApp(from: fromIndex, to: insertionIndex)
         }
     }
 }

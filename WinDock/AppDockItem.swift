@@ -524,6 +524,7 @@ class TrackingNSView: NSView, NSDraggingSource {
     /// How far (points) the pointer must travel with the button down before a press turns into a
     /// reorder drag. Anything less is still a click. AppKit's own drag start is only ~3 points.
     static let dragThreshold: CGFloat = 12
+    static let dragSessionEnded = Notification.Name("WinDockDragSessionEnded")
 
     // Never take clicks from the SwiftUI content above this background view.
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
@@ -594,6 +595,8 @@ class TrackingNSView: NSView, NSDraggingSource {
         // The drag loop eats the mouse-up, so clear the press here.
         mouseDownLocation = nil
         onDragChange?(false)
+        // Drop targets can miss the end (e.g. a late dropUpdated); this always comes last.
+        NotificationCenter.default.post(name: TrackingNSView.dragSessionEnded, object: nil)
     }
     
     override func updateTrackingAreas() {
