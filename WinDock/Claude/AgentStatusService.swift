@@ -5,7 +5,8 @@ import Combine
 enum AgentKind: String { case claude, codex }
 
 enum AgentState: Int, Comparable {
-    case needsYou, working, done
+    /// idle: a Claude app session with nothing going on (no hook event since WinDock started).
+    case needsYou, working, done, idle
     static func < (a: AgentState, b: AgentState) -> Bool { a.rawValue < b.rawValue }
 }
 
@@ -25,14 +26,24 @@ struct AgentSession: Identifiable, Equatable {
     /// What the user last asked it.
     var lastPrompt: String = ""
     var transcriptPath: String = ""
+    /// Set for a Claude desktop app session: it stays on the taskbar until it's archived in the app.
+    var desktopLocalID: String?
+    var environment: SessionEnvironment?
+    /// The process ended (SessionEnd, or it's gone): a terminal or Codex session then fades like a finished task.
+    var ended = false
+    var endedAt: Date?
     /// False until the user has prompted it: an idle session that was only opened is not shown.
     var hasActivity = false
     var firstActivity: Date
     var updatedAt: Date
     var stateSince: Date
 
+    /// A Claude app session that isn't in an environment (the app lists it under Recents).
+    var isRecent: Bool { desktopLocalID != nil && environment == nil }
+
     var project: String {
-        cwd.isEmpty ? String(sessionID.prefix(8)) : URL(fileURLWithPath: cwd).lastPathComponent
+        if let environment, !environment.name.isEmpty { return environment.name }
+        return cwd.isEmpty ? String(sessionID.prefix(8)) : URL(fileURLWithPath: cwd).lastPathComponent
     }
 
     /// Second line of a chip: the session's title, else what it was last asked.
@@ -247,6 +258,10 @@ final class AgentStatusService: ObservableObject {
     /// Sessions whose panel is open stay on the taskbar even after a finished chip would fade.
     @Published var pinnedIDs: Set<String> = []
     private var reader: AgentEventReader?
+    private var desktopWatcher: DesktopSessionWatcher?
+    /// Claude app sessions by local id and by Claude Code session id, to route hook events to their chip.
+    private var desktopKeyByLocal: [String: String] = [:]
+    private var desktopKeyByCLI: [String: String] = [:]
     private var tickTask: Task<Void, Never>?
 
     private init() {
@@ -265,25 +280,34 @@ final class AgentStatusService: ObservableObject {
             Task { @MainActor in AgentStatusService.shared.apply(events) }
         }
         reader?.start()
-        AppLogger.shared.info("AgentStatusService watching \(url.path)")
+        desktopWatcher = DesktopSessionWatcher { records in
+            Task { @MainActor in AgentStatusService.shared.applyDesktop(records) }
+        }
+        desktopWatcher?.start()
+        AppLogger.shared.info("AgentStatusService watching \(url.path) and the Claude app's sessions")
     }
 
     // MARK: Views
 
     private func isVisible(_ s: AgentSession) -> Bool {
-        guard s.hasActivity else { return false }
+        guard s.hasActivity || s.desktopLocalID != nil else { return false }
         if let dismissed = dismissedAt[s.id], s.updatedAt <= dismissed { return false }
         return true
     }
 
-    /// Taskbar chips (B, E): waiting, working, and recently finished sessions, in a stable order.
+    /// Taskbar chips, in a stable order: every Claude app session until it's archived (like the app's sidebar),
+    /// and terminal / Codex / WinDock-task sessions while their process runs, plus a while after it ends.
     var chips: [AgentSession] {
         sessions.values.filter { s in
             guard isVisible(s) else { return false }
-            return s.state != .done || now.timeIntervalSince(s.stateSince) < Self.doneChipLifetime
-                || pinnedIDs.contains(s.id)
+            if s.desktopLocalID != nil || pinnedIDs.contains(s.id) { return true }
+            guard s.ended else { return true }
+            return now.timeIntervalSince(s.endedAt ?? s.stateSince) < Self.doneChipLifetime
         }
-        .sorted { $0.firstActivity < $1.firstActivity }
+        .sorted { a, b in
+            let ra = a.environment?.order ?? Int.max, rb = b.environment?.order ?? Int.max
+            return ra != rb ? ra < rb : a.firstActivity < b.firstActivity
+        }
     }
 
     func list(_ state: AgentState) -> [AgentSession] {
@@ -301,7 +325,6 @@ final class AgentStatusService: ObservableObject {
 
     func open(_ session: AgentSession) {
         ClaudeCLI.open(session)
-        if session.state == .done { dismiss(session) }
     }
 
     func dismiss(_ session: AgentSession) {
@@ -331,6 +354,10 @@ final class AgentStatusService: ObservableObject {
         s.detail = prompt
         s.lastPrompt = prompt
         s.hasActivity = true
+        if let previous = sessions[id] {
+            s.firstActivity = previous.firstActivity // a reply keeps the chip where it was
+            s.title = previous.title
+        }
         sessions[id] = s
         scheduleTick()
     }
@@ -338,10 +365,14 @@ final class AgentStatusService: ObservableObject {
     /// A headless task whose process ended without a Stop event (it failed to start, or was killed).
     func markTaskEnded(sessionID: String, detail: String) {
         let id = "claude:\(sessionID)"
-        guard var s = sessions[id], s.state == .working else { return }
-        s.state = .done
-        s.detail = detail
-        s.stateSince = Date()
+        guard var s = sessions[id] else { return }
+        if s.state == .working {
+            s.state = .done
+            s.detail = detail
+            s.stateSince = Date()
+        }
+        s.ended = true
+        s.endedAt = Date()
         s.updatedAt = Date()
         sessions[id] = s
         scheduleTick()
@@ -356,9 +387,20 @@ final class AgentStatusService: ObservableObject {
             let date = event.ts.map { Date(timeIntervalSince1970: $0) } ?? Date()
             guard date > cutoff else { continue }
             let agent = AgentKind(rawValue: event.agent ?? "") ?? .claude
-            let id = "\(agent.rawValue):\(sessionID)"
+            var id = "\(agent.rawValue):\(sessionID)"
+            if let host = event.hostSession, let key = desktopKeyByLocal[host] {
+                id = key
+            } else if agent == .claude, let key = desktopKeyByCLI[sessionID] {
+                id = key
+            }
             let kind = event.event ?? ""
 
+            if kind == "SessionEnd", var desktop = sessions[id], desktop.desktopLocalID != nil {
+                // The Claude app stopped the session's process; the session itself lives on in the app.
+                if desktop.state == .working { desktop.state = .idle; desktop.stateSince = date }
+                sessions[id] = desktop
+                continue
+            }
             if kind == "SessionEnd" {
                 // Keep what a finished session said (a one-shot `claude -p` ends right after answering);
                 // nobody can answer an ended session, so it counts as done. Idle ones just go.
@@ -367,6 +409,8 @@ final class AgentStatusService: ObservableObject {
                     ended.state = .done
                     ended.updatedAt = max(ended.updatedAt, date)
                     ended.pid = nil
+                    ended.ended = true
+                    ended.endedAt = date
                     sessions[id] = ended
                 } else {
                     sessions[id] = nil
@@ -375,12 +419,16 @@ final class AgentStatusService: ObservableObject {
             }
             var s = sessions[id] ?? AgentSession(id: id, agent: agent, sessionID: sessionID,
                                                  firstActivity: date, updatedAt: date, stateSince: date)
-            if let cwd = event.cwd, !cwd.isEmpty { s.cwd = cwd }
-            if let host = event.host, !host.isEmpty { s.hostBundleID = host }
-            if let hostSession = event.hostSession, !hostSession.isEmpty { s.hostSessionID = hostSession }
+            if s.desktopLocalID == nil {
+                // A Claude app session keeps the app's folder and title; the hook's cwd follows every `cd`.
+                if let cwd = event.cwd, !cwd.isEmpty { s.cwd = cwd }
+                if let host = event.host, !host.isEmpty { s.hostBundleID = host }
+                if let hostSession = event.hostSession, !hostSession.isEmpty { s.hostSessionID = hostSession }
+            }
+            if kind != "Stop", s.ended { s.ended = false; s.endedAt = nil }
             if let pid = event.pid.flatMap({ Int32($0) }) { s.pid = pid }
             if let path = event.transcript, !path.isEmpty { s.transcriptPath = path }
-            if let title = event.title, !title.isEmpty { s.title = title }
+            if s.desktopLocalID == nil, let title = event.title, !title.isEmpty { s.title = title }
             s.updatedAt = max(s.updatedAt, date)
 
             func set(_ state: AgentState, _ detail: String?) {
@@ -395,8 +443,11 @@ final class AgentStatusService: ObservableObject {
 
             switch kind {
             case "UserPromptSubmit":
-                if let prompt = event.prompt, !prompt.isEmpty { s.lastPrompt = prompt }
-                set(.working, event.prompt)
+                // The app also submits its own wrapped messages (<task-notification>, <cross-session-message>…).
+                let prompt = (event.prompt ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let typed = prompt.hasPrefix("<") ? "" : prompt
+                if !typed.isEmpty { s.lastPrompt = typed }
+                set(.working, typed)
             case "PreToolUse":
                 let question = event.question ?? ""
                 set(.needsYou, event.tool == "ExitPlanMode" ? "Plan ready for your review" : question)
@@ -424,6 +475,40 @@ final class AgentStatusService: ObservableObject {
         scheduleTick()
     }
 
+    /// Mirrors the Claude app's sidebar: one chip per session that isn't archived. Hook events (applied by id
+    /// "desktop:<local id>") give it its state; an archived or deleted session's chip goes away.
+    func applyDesktop(_ records: [DesktopSessionRecord]) {
+        var byLocal: [String: String] = [:]
+        var byCLI: [String: String] = [:]
+        for record in records {
+            let key = "desktop:\(record.localID)"
+            byLocal[record.localID] = key
+            byCLI[record.cliSessionID] = key
+            // Events that came in before this record was read were filed under the Claude Code session id.
+            let earlier = sessions.removeValue(forKey: "claude:\(record.cliSessionID)")
+            var s = sessions[key] ?? earlier ?? AgentSession(id: key, agent: .claude, sessionID: record.cliSessionID,
+                                                             firstActivity: record.createdAt,
+                                                             updatedAt: record.lastActivityAt,
+                                                             stateSince: record.lastActivityAt)
+            if sessions[key] == nil && earlier == nil { s.state = .idle }
+            s = AgentSession(id: key, agent: .claude, sessionID: record.cliSessionID, cwd: record.cwd,
+                             hostBundleID: SessionReply.claudeBundleID, hostSessionID: record.localID, pid: s.pid,
+                             state: s.state, detail: s.detail, title: record.title, lastPrompt: s.lastPrompt,
+                             transcriptPath: record.transcriptPath.isEmpty ? s.transcriptPath : record.transcriptPath,
+                             desktopLocalID: record.localID,
+                             environment: record.environment.flatMap { $0.name.isEmpty ? nil : $0 },
+                             ended: false, endedAt: nil,
+                             hasActivity: true, firstActivity: record.createdAt,
+                             updatedAt: max(s.updatedAt, record.lastActivityAt), stateSince: s.stateSince)
+            if sessions[key] != s { sessions[key] = s }
+        }
+        for (id, s) in sessions where s.desktopLocalID != nil && byLocal[s.desktopLocalID!] == nil {
+            sessions[id] = nil // archived (or deleted) in the Claude app
+        }
+        desktopKeyByLocal = byLocal
+        desktopKeyByCLI = byCLI
+    }
+
     /// "Which one?", "**Which one?**", "¿Cuál prefieres?" — ignoring Markdown and quotes after the mark.
     nonisolated static func endsWithQuestion(_ text: String) -> Bool {
         let trailing = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "*_`)]\"'»"))
@@ -435,7 +520,23 @@ final class AgentStatusService: ObservableObject {
         for (id, s) in sessions {
             let age = date.timeIntervalSince(s.updatedAt)
             let deadProcess = s.pid.map { kill($0, 0) == -1 && errno == ESRCH } ?? false
-            if s.state == .working && (age > Self.staleWorking || (deadProcess && age > 60)) {
+            if s.desktopLocalID != nil {
+                // Claude app sessions go only when archived (applyDesktop); a silent "working" one is idle.
+                if s.state == .working && (age > Self.staleWorking || (deadProcess && age > 60)) {
+                    var idle = s
+                    idle.state = .idle
+                    idle.stateSince = date
+                    sessions[id] = idle
+                }
+                continue
+            }
+            if deadProcess && age > 60 && !s.ended {
+                var gone = s
+                gone.ended = true
+                gone.endedAt = date
+                if gone.state == .working { gone.state = .done; gone.stateSince = date }
+                sessions[id] = gone
+            } else if s.state == .working && age > Self.staleWorking {
                 sessions[id] = nil
             } else if age > 24 * 3600 {
                 sessions[id] = nil
@@ -448,8 +549,8 @@ final class AgentStatusService: ObservableObject {
         now = Date()
         tickTask?.cancel()
         var next: Date?
-        for s in sessions.values where s.state == .done && isVisible(s) {
-            let expiry = s.stateSince.addingTimeInterval(Self.doneChipLifetime)
+        for s in sessions.values where s.ended && s.desktopLocalID == nil && isVisible(s) {
+            let expiry = (s.endedAt ?? s.stateSince).addingTimeInterval(Self.doneChipLifetime)
             if expiry > now { next = min(next ?? expiry, expiry) }
         }
         if let mutedUntil, mutedUntil > now { next = min(next ?? mutedUntil, mutedUntil) }

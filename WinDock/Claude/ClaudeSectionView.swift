@@ -12,7 +12,7 @@ struct ClaudeSectionView: View {
         case .off: EmptyView()
         case .hub:
             HStack(spacing: 6) {
-                AgentChipsView(limit: 4, opensPanels: true)
+                AgentChipsView(limit: 7, opensPanels: true)
                 AskButton()
             }
         case .ask: AskButton()
@@ -87,6 +87,91 @@ struct AgentStatusIcon: View {
         case .done:
             Image(systemName: "checkmark").font(.system(size: size, weight: .bold)).foregroundStyle(Color.green)
                 .accessibilityLabel("Done")
+        case .idle:
+            Circle().stroke(Color.secondary.opacity(0.7), lineWidth: 1.2).frame(width: size - 2, height: size - 2)
+                .frame(width: size, height: size)
+                .accessibilityLabel("Idle")
+        }
+    }
+}
+
+/// A session's environment icon in its colour, with the status on it: a turning ring while it works, an orange
+/// dot when it waits for you, a green check when it's done. Sessions outside an environment get a plain icon.
+struct SessionChipIcon: View {
+    let session: AgentSession
+    var size: CGFloat = 20
+    @State private var spin = false
+
+    private var tint: Color {
+        guard let environment = session.environment else { return .secondary }
+        return Self.color(environment.color)
+    }
+
+    private var symbol: String {
+        if let environment = session.environment { return environment.symbol }
+        if session.isRecent { return "clock" }
+        switch session.hostBundleID {
+        case "com.openai.codex": return "chevron.left.forwardslash.chevron.right"
+        case Bundle.main.bundleIdentifier: return "bolt"
+        default: return "terminal"
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                .fill(tint.opacity(session.environment == nil ? 0.12 : 0.22))
+            Image(systemName: symbol)
+                .font(.system(size: size * 0.52, weight: .semibold))
+                .foregroundStyle(tint)
+            if session.state == .working {
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .trim(from: 0, to: 0.28)
+                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
+                    .padding(-2)
+                    .rotationEffect(.degrees(spin ? 360 : 0))
+                    .onAppear {
+                        withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) { spin = true }
+                    }
+                    .onDisappear { spin = false }
+            }
+        }
+        .frame(width: size, height: size)
+        .overlay(alignment: .bottomTrailing) { badge.offset(x: 3, y: 3) }
+        .accessibilityElement()
+        .accessibilityLabel("\(session.project), \(agentStateLabel(session.state))")
+    }
+
+    @ViewBuilder
+    private var badge: some View {
+        switch session.state {
+        case .needsYou:
+            Circle().fill(Color.orange).frame(width: 8, height: 8)
+                .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
+        case .done:
+            Image(systemName: "checkmark.circle.fill")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(Color.white, Color.green)
+                .background(Circle().fill(Color(nsColor: .windowBackgroundColor)).padding(-1))
+        case .working, .idle:
+            EmptyView()
+        }
+    }
+
+    static func color(_ name: String?) -> Color {
+        switch (name ?? "").lowercased() {
+        case "red": return .red
+        case "orange": return .orange
+        case "yellow", "amber": return .yellow
+        case "green", "emerald", "lime": return .green
+        case "teal", "cyan": return .teal
+        case "blue", "sky": return .blue
+        case "indigo": return .indigo
+        case "purple", "violet": return .purple
+        case "pink", "rose", "fuchsia": return .pink
+        case "brown": return .brown
+        case "gray", "grey", "slate", "neutral": return .gray
+        default: return .accentColor
         }
     }
 }
@@ -103,6 +188,7 @@ func agentStateLabel(_ state: AgentState) -> String {
     case .working: return "Working"
     case .needsYou: return "Waiting for you"
     case .done: return "Done"
+    case .idle: return "Idle"
     }
 }
 
@@ -117,8 +203,14 @@ struct AgentChipsView: View {
     var body: some View {
         let chips = service.chips
         HStack(spacing: 4) {
-            ForEach(Self.shown(chips, limit: limit)) { session in
-                AgentChip(session: session, opensPanel: opensPanels)
+            let shown = Self.shown(chips, limit: limit)
+            ForEach(Array(shown.enumerated()), id: \.element.id) { index, session in
+                // Sessions outside an environment (Claude's Recents, terminals, Codex) come after a divider.
+                if index > 0, shown[index - 1].environment != nil, session.environment == nil {
+                    Rectangle().fill(Color.primary.opacity(0.18)).frame(width: 1, height: 18).padding(.horizontal, 2)
+                }
+                AgentChip(session: session, opensPanel: opensPanels,
+                          textWidth: chips.count > 4 ? 104 : 150)
             }
             if chips.count > limit {
                 Button { showOverflow.toggle() } label: {
@@ -151,6 +243,7 @@ extension AgentChipsView {
 struct AgentChip: View {
     let session: AgentSession
     var opensPanel = false
+    var textWidth: CGFloat = 150
     @ObservedObject private var service = AgentStatusService.shared
     @ObservedObject private var panels = SessionPanelManager.shared
     @AppStorage("dockSize") private var dockSize: DockSize = .medium
@@ -161,33 +254,56 @@ struct AgentChip: View {
 
     /// Two lines (project, then the session's title) fit in every taskbar size.
     static func height(_ size: DockSize) -> CGFloat { size.isCompact ? 30 : 36 }
+    static let clickSettingKey = "agentChipClick"
+
+    /// The session's name on top; the project (environment) and what it was last asked below.
+    private var chipTitle: String {
+        if !session.title.isEmpty { return session.title }
+        if !session.lastPrompt.isEmpty { return session.lastPrompt }
+        return session.project
+    }
+
+    private var chipSubtitle: String {
+        var parts = [session.isRecent ? "Recent · \(session.project)" : session.project]
+        if !session.title.isEmpty, !session.lastPrompt.isEmpty {
+            parts.append(session.lastPrompt.split(whereSeparator: \.isNewline).first.map(String.init) ?? "")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var clickHint: String {
+        UserDefaults.standard.string(forKey: Self.clickSettingKey) == "panel"
+            ? "Click: panel · ⌘-click: \(ClaudeCLI.openLabel(session))"
+            : "Click: \(ClaudeCLI.openLabel(session)) · ⌘-click: panel"
+    }
 
     private var panelOpen: Bool { opensPanel && panels.isOpen(session.id) }
 
     var body: some View {
         Button(action: click) {
-            HStack(spacing: 6) {
-                AgentStatusIcon(state: session.state)
+            HStack(spacing: 7) {
+                SessionChipIcon(session: session)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(session.project)
+                    Text(chipTitle)
                         .font(.system(size: 11.5, weight: session.state == .needsYou ? .bold : .semibold))
-                    if !session.subtitle.isEmpty {
-                        Text(session.subtitle)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
+                        .foregroundStyle(session.isRecent ? Color.secondary : Color.primary)
+                    Text(chipSubtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
                 }
                 .lineLimit(1)
-                .frame(maxWidth: 150, alignment: .leading)
+                .frame(maxWidth: textWidth, alignment: .leading)
             }
-            .padding(.horizontal, 8)
+            .padding(.leading, 6)
+            .padding(.trailing, 8)
             .frame(height: Self.height(dockSize))
             .background(RoundedRectangle(cornerRadius: 6).fill(background))
             .overlay(RoundedRectangle(cornerRadius: 6).stroke(border, lineWidth: 1))
+            .opacity(session.isRecent && session.state == .idle ? 0.75 : 1)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(opensPanel ? "\(session.project): \(session.subtitle)" : "")
+        .help(opensPanel ? "\(session.project): \(session.subtitle)\n\(clickHint)" : "")
         .accessibilityLabel("\(session.project), \(session.subtitle), \(agentStateLabel(session.state))")
         .onHover { hovering = $0; if !opensPanel { updateCard() } }
         .popover(isPresented: $showCard, arrowEdge: .top) {
@@ -202,15 +318,20 @@ struct AgentChip: View {
             Button("Open folder") { service.openFolder(session) }
                 .disabled(session.cwd.isEmpty)
             Divider()
-            Button("Dismiss") {
+            Button("Hide from taskbar") {
                 panels.hide(session.id)
                 service.dismiss(session)
             }
         }
     }
 
+    /// Ask + sessions: a click does what Settings says (open in the app by default), ⌘-click the other.
     private func click() {
-        if opensPanel {
+        let panelFirst = UserDefaults.standard.string(forKey: Self.clickSettingKey) == "panel"
+        // The click's own flags (the live keyboard state can miss a ⌘ held only for the click).
+        let flags = NSApp.currentEvent?.modifierFlags ?? NSEvent.modifierFlags
+        let command = flags.contains(.command)
+        if opensPanel && panelFirst != command {
             panels.toggle(session)
         } else {
             service.open(session)
@@ -227,7 +348,7 @@ struct AgentChip: View {
         switch session.state {
         case .needsYou: return Color.orange.opacity(0.16)
         case .working: return Color.primary.opacity(0.08)
-        case .done: return Color.primary.opacity(0.05)
+        case .done, .idle: return Color.primary.opacity(0.05)
         }
     }
 
@@ -275,7 +396,7 @@ struct AgentCard: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(claudeClay)
-                Button("Dismiss") {
+                Button("Hide") {
                     onClose?()
                     service.dismiss(session)
                 }
@@ -451,7 +572,7 @@ struct InboxRow: View {
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(prominent ? 0.07 : 0.03)))
         .contextMenu {
             Button("Open folder") { service.openFolder(session) }.disabled(session.cwd.isEmpty)
-            Button("Dismiss") { service.dismiss(session) }
+            Button("Hide") { service.dismiss(session) }
         }
     }
 }
@@ -834,18 +955,20 @@ final class ProjectFinder: ObservableObject {
 /// It runs with the user's own Claude Code settings; its hook events turn it into a chip.
 enum AgentTaskRunner {
     @MainActor
-    static func run(prompt: String, in directory: URL) {
+    /// `resume`: a reply to an earlier task, continuing its Claude Code session.
+    static func run(prompt: String, in directory: URL, resume: String? = nil) {
         guard let binary = ClaudeCLI.binaryPath else {
             AppLogger.shared.error("Command bar: no claude binary found")
             return
         }
-        let sessionID = UUID().uuidString.lowercased()
+        let sessionID = resume ?? UUID().uuidString.lowercased()
         let outputURL = ClaudeCLI.tasksDir.appendingPathComponent("\(sessionID).json")
         FileManager.default.createFile(atPath: outputURL.path, contents: nil)
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: binary)
-        process.arguments = ["-p", prompt, "--session-id", sessionID, "--output-format", "json"]
+        process.arguments = ["-p", prompt, resume == nil ? "--session-id" : "--resume", sessionID,
+                             "--output-format", "json"]
         process.currentDirectoryURL = directory
         process.environment = ClaudeCLI.environment(chat: false)
         process.standardInput = FileHandle.nullDevice

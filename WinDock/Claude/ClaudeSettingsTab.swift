@@ -7,6 +7,7 @@ struct ClaudeSettingsTab: View {
     @ObservedObject private var ui = ClaudeUI.shared
     @State private var hookStatus = AgentHookInstaller.status()
     @State private var hookMessage: String?
+    @AppStorage(AgentChip.clickSettingKey) private var chipClick = "app"
 
     private var mode: ClaudeSectionMode { ClaudeSectionMode(rawValue: modeRaw) ?? .off }
 
@@ -23,6 +24,15 @@ struct ClaudeSettingsTab: View {
                     }
                 }
                 .pickerStyle(.radioGroup)
+                if mode == .hub {
+                    Picker("Click a session chip:", selection: $chipClick) {
+                        Text("Open it in its app (⌘-click shows the panel)").tag("app")
+                        Text("Show its panel (⌘-click opens it in its app)").tag("panel")
+                    }
+                    Text("Hide (in a chip's menu or panel) only takes the chip off the taskbar until the session does something new. It doesn't archive, stop or delete anything, so it asks no confirmation.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if let problem = ui.hotKeyProblem {
                     Label(problem, systemImage: "exclamationmark.triangle")
                         .font(.caption)

@@ -153,10 +153,11 @@ final class SessionTranscriptModel: ObservableObject {
 final class SessionPanelManager: ObservableObject {
     static let shared = SessionPanelManager()
     static let size = NSSize(width: 380, height: 500)
+    static let askPanelWidth: CGFloat = 400
 
     @Published private(set) var openIDs: [String] = []
-    private var panels: [String: NSPanel] = [:]
-    private var cancellable: AnyCancellable?
+    private var panels: [String: KeyablePanel] = [:]
+    private var cancellables: Set<AnyCancellable> = []
 
     func isOpen(_ id: String) -> Bool { openIDs.contains(id) }
 
@@ -171,7 +172,7 @@ final class SessionPanelManager: ObservableObject {
         AgentStatusService.shared.pinnedIDs.insert(session.id)
         watchSessions()
         layout()
-        // Shown without taking the keyboard from the app the user is in: the panel is for reading.
+        // Shown without taking the keyboard from the app the user is in; clicking the reply box makes it key.
         panel.orderFrontRegardless()
     }
 
@@ -188,21 +189,29 @@ final class SessionPanelManager: ObservableObject {
 
     /// Closes the panel of a session that went away (dismissed, or ended and pruned), and keeps the order in step.
     private func watchSessions() {
-        guard cancellable == nil else { return }
-        cancellable = AgentStatusService.shared.$sessions
+        guard cancellables.isEmpty else { return }
+        AgentStatusService.shared.$sessions
             .receive(on: RunLoop.main)
             .sink { [weak self] sessions in
                 guard let self else { return }
                 for id in self.openIDs where sessions[id] == nil { self.hide(id) }
             }
+            .store(in: &cancellables)
+        // The Ask panel opens at the right edge: move the session panels left of it while it's open.
+        ClaudeUI.shared.$askPresented
+            .removeDuplicates()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] open in self?.layout(askOpen: open, animate: true) }
+            .store(in: &cancellables)
     }
 
-    private func makePanel(for id: String) -> NSPanel {
-        let panel = NSPanel(contentRect: NSRect(origin: .zero, size: Self.size),
+    private func makePanel(for id: String) -> KeyablePanel {
+        let panel = KeyablePanel(contentRect: NSRect(origin: .zero, size: Self.size),
                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         panel.level = .floating
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
+        panel.becomesKeyOnlyIfNeeded = true
         panel.isReleasedWhenClosed = false
         panel.backgroundColor = .clear
         panel.isOpaque = false
@@ -216,17 +225,101 @@ final class SessionPanelManager: ObservableObject {
     }
 
     /// Open panels sit side by side from the right edge, in the chips' order, just above the taskbar.
-    private func layout() {
+    private func layout(askOpen: Bool? = nil, animate: Bool = false) {
         guard let screen = ChatPanelManager.taskbarScreen else { return }
+        let askOpen = askOpen ?? ClaudeUI.shared.askPresented
         let taskbarTop = ChatPanelManager.taskbarTop(on: screen)
         let chipOrder = AgentStatusService.shared.chips.map(\.id)
         let order = chipOrder.filter { openIDs.contains($0) } + openIDs.filter { !chipOrder.contains($0) }
         let gap: CGFloat = 10
+        // The Ask popover is 380 wide and hangs from the Ask button at the right end of the taskbar.
+        let right = screen.frame.maxX - (askOpen ? Self.askPanelWidth + gap : 0)
         for (index, id) in order.reversed().enumerated() {
-            let x = screen.frame.maxX - gap - CGFloat(index + 1) * Self.size.width - CGFloat(index) * gap
-            panels[id]?.setFrame(NSRect(x: max(screen.frame.minX + gap, x), y: taskbarTop + 8,
-                                        width: Self.size.width, height: Self.size.height), display: true)
+            let x = right - gap - CGFloat(index + 1) * Self.size.width - CGFloat(index) * gap
+            let frame = NSRect(x: max(screen.frame.minX + gap, x), y: taskbarTop + 8,
+                               width: Self.size.width, height: Self.size.height)
+            panels[id]?.setFrame(frame, display: true, animate: animate)
         }
+    }
+}
+
+// MARK: - Replying to a session
+
+/// Sends a reply typed in a session panel to where the session runs. Neither the Claude app nor Claude Code
+/// takes messages from outside, so for the Claude app WinDock opens the session and types the reply into it.
+@MainActor
+enum SessionReply {
+    enum Route: Equatable {
+        /// The Claude desktop app: open the session by its link, paste, press Return.
+        case claudeApp
+        /// A headless task WinDock started: `claude -p --resume` in its folder (nothing else holds it).
+        case headless
+        /// A terminal or the Codex app: WinDock can't tell which tab or thread is the session's.
+        case elsewhere
+    }
+
+    static let claudeBundleID = "com.anthropic.claudefordesktop"
+
+    static func route(_ session: AgentSession) -> Route {
+        if session.hostSessionID?.hasPrefix("local_") == true { return .claudeApp }
+        if session.agent == .claude,
+           session.hostBundleID == nil || session.hostBundleID == Bundle.main.bundleIdentifier { return .headless }
+        return .elsewhere
+    }
+
+    /// What to show in the panel after sending.
+    static func send(_ text: String, to session: AgentSession) async -> String {
+        switch route(session) {
+        case .headless:
+            AgentTaskRunner.run(prompt: text, in: URL(fileURLWithPath: session.cwd), resume: session.sessionID)
+            return "Sent"
+        case .elsewhere:
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            ClaudeCLI.open(session)
+            return "Copied: paste it in \(session.hostName)"
+        case .claudeApp:
+            ClaudeCLI.open(session)
+            // Wait for Claude to come to the front, then give it a moment to switch to the session.
+            var front = false
+            for _ in 0..<40 {
+                if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == claudeBundleID { front = true; break }
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard front else {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                return "Claude didn't open; your reply is on the clipboard"
+            }
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == claudeBundleID else {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                return "Claude lost focus; your reply is on the clipboard"
+            }
+            let saved = NSPasteboard.general.string(forType: .string)
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            postKey(9, command: true)          // ⌘V
+            try? await Task.sleep(for: .milliseconds(250))
+            postKey(36, command: false)        // Return
+            try? await Task.sleep(for: .milliseconds(400))
+            NSPasteboard.general.clearContents()
+            if let saved { NSPasteboard.general.setString(saved, forType: .string) }
+            return "Sent in Claude"
+        }
+    }
+
+    private static func postKey(_ code: CGKeyCode, command: Bool) {
+        let source = CGEventSource(stateID: .combinedSessionState)
+        let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true)
+        let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false)
+        if command {
+            down?.flags = .maskCommand
+            up?.flags = .maskCommand
+        }
+        down?.post(tap: .cghidEventTap)
+        up?.post(tap: .cghidEventTap)
     }
 }
 
@@ -237,15 +330,19 @@ struct SessionPanelView: View {
     let onClose: () -> Void
     @ObservedObject private var service = AgentStatusService.shared
     @StateObject private var transcript = SessionTranscriptModel()
+    @State private var draft = ""
+    @State private var sending = false
+    @State private var sendNote: String?
 
     var body: some View {
         VStack(spacing: 0) {
             if let session = service.sessions[sessionID] {
                 header(session)
+                status(session)
                 Divider()
                 messages(session)
                 Divider()
-                footer(session)
+                reply(session)
             } else {
                 Spacer()
                 Text("This session has ended.").foregroundStyle(.secondary)
@@ -258,24 +355,59 @@ struct SessionPanelView: View {
         .onChange(of: service.sessions[sessionID]?.updatedAt) { _, _ in
             if let s = service.sessions[sessionID] { transcript.reload(s) }
         }
+        .onExitCommand(perform: onClose)
     }
 
     private func header(_ session: AgentSession) -> some View {
         HStack(spacing: 8) {
-            AgentStatusIcon(state: session.state, size: 9)
+            SessionChipIcon(session: session, size: 24)
             VStack(alignment: .leading, spacing: 1) {
-                Text(session.project).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                if !session.subtitle.isEmpty {
-                    Text(session.subtitle).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
-                }
+                Text(session.title.isEmpty ? session.project : session.title)
+                    .font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                Text(session.isRecent ? "Recent · \(session.project)" : session.project)
+                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 4)
+            Button(ClaudeCLI.openLabel(session)) { ClaudeCLI.open(session) }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(red: 0.85, green: 0.47, blue: 0.34))
+                .controlSize(.small)
             panelButton("folder", "Open folder") { service.openFolder(session) }
                 .disabled(session.cwd.isEmpty)
+            panelButton("eye.slash", "Hide from the taskbar until it does something new (doesn't archive or stop it)") {
+                onClose()
+                service.dismiss(session)
+            }
             panelButton("xmark", "Close panel", action: onClose)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.top, 9)
+        .padding(.bottom, 4)
+    }
+
+    private func status(_ session: AgentSession) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 4) {
+                Text(agentStateLabel(session.state))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(session.state == .needsYou ? Color.orange : Color.secondary)
+                Text("· \(session.hostName) · \(agentElapsed(session.firstActivity, now: service.now))")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            if session.state == .needsYou, !session.detail.isEmpty, waitingItemID(session) == nil {
+                Text(MessageBubble.markdown(session.detail))
+                    .font(.system(size: 12))
+                    .lineLimit(4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func messages(_ session: AgentSession) -> some View {
@@ -291,8 +423,9 @@ struct SessionPanelView: View {
                             .font(.system(size: 12))
                             .foregroundStyle(.secondary)
                     }
+                    let waitingID = waitingItemID(session)
                     ForEach(transcript.items) { item in
-                        TranscriptRow(item: item)
+                        TranscriptRow(item: item, waiting: item.id == waitingID)
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
@@ -304,42 +437,83 @@ struct SessionPanelView: View {
         }
     }
 
-    private func footer(_ session: AgentSession) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text(agentStateLabel(session.state))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(session.state == .needsYou ? Color.orange : Color.secondary)
-                Text("· \(session.hostName) · \(agentElapsed(session.firstActivity, now: service.now))")
-                    .font(.system(size: 11))
+    /// When the session waits on its last answer (a question at the end), that answer is highlighted in place
+    /// rather than repeated above. Prompts for a tool, a permission or a plan keep their own box.
+    private func waitingItemID(_ session: AgentSession) -> Int? {
+        guard session.state == .needsYou,
+              let last = transcript.items.last(where: { $0.kind == .assistant }) else { return nil }
+        let detail = session.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !detail.isEmpty else { return last.id }
+        return last.text.hasPrefix(String(detail.prefix(120))) ? last.id : nil
+    }
+
+    private func reply(_ session: AgentSession) -> some View {
+        let route = SessionReply.route(session)
+        return VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .center, spacing: 8) {
+                TextField("", text: $draft, prompt: Text(placeholder(route, session)), axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .lineLimit(1...5)
+                    .onSubmit { send(session) }
+                    .disabled(sending)
+                if sending {
+                    ProgressView().controlSize(.small).frame(width: 20, height: 20)
+                } else {
+                    Button { send(session) } label: {
+                        Image(systemName: "arrow.up.circle.fill").font(.system(size: 20))
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                     ? Color.secondary : Color(red: 0.85, green: 0.47, blue: 0.34))
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .help(routeHelp(route, session))
+                }
+            }
+            .padding(.leading, 12)
+            .padding(.trailing, 7)
+            .padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.07)))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.primary.opacity(0.08)))
+            if let sendNote {
+                Text(sendNote)
+                    .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .padding(.leading, 6)
+                    .transition(.opacity)
             }
-            if session.state == .needsYou, !session.detail.isEmpty {
-                Text(MessageBubble.markdown(session.detail))
-                    .font(.system(size: 12))
-                    .lineLimit(3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.12)))
-            }
-            HStack(spacing: 6) {
-                Button(session.state == .needsYou ? "\(ClaudeCLI.openLabel(session)) to answer"
-                                                  : ClaudeCLI.openLabel(session)) {
-                    ClaudeCLI.open(session)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(red: 0.85, green: 0.47, blue: 0.34))
-                Button("Dismiss") {
-                    onClose()
-                    service.dismiss(session)
-                }
-                .buttonStyle(.bordered)
-                Spacer()
-            }
-            .controlSize(.small)
         }
-        .padding(12)
+        .padding(10)
+    }
+
+    private func routeHelp(_ route: SessionReply.Route, _ session: AgentSession) -> String {
+        switch route {
+        case .claudeApp: return "Opens this session in Claude and sends your reply there"
+        case .headless: return "Resumes this task with your reply"
+        case .elsewhere: return "Copies your reply and opens \(session.hostName); paste it there"
+        }
+    }
+
+    private func placeholder(_ route: SessionReply.Route, _ session: AgentSession) -> String {
+        switch route {
+        case .claudeApp, .headless: return session.state == .needsYou ? "Answer…" : "Reply…"
+        case .elsewhere: return "Reply (copied for \(session.hostName))…"
+        }
+    }
+
+    private func send(_ session: AgentSession) {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !sending else { return }
+        sending = true
+        sendNote = nil
+        Task { @MainActor in
+            let note = await SessionReply.send(text, to: session)
+            draft = ""
+            sending = false
+            withAnimation { sendNote = note }
+            try? await Task.sleep(for: .seconds(4))
+            if sendNote == note { withAnimation { sendNote = nil } }
+        }
     }
 
     private func panelButton(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
@@ -358,7 +532,12 @@ struct SessionPanelView: View {
 
 struct TranscriptRow: View {
     let item: TranscriptItem
+    /// The message the session is waiting on you about.
+    var waiting = false
     @State private var expanded = false
+
+    /// Long messages are cut to this height; "Show more" opens them.
+    private static let collapsedHeight: CGFloat = 240
 
     var body: some View {
         switch item.kind {
@@ -367,32 +546,60 @@ struct TranscriptRow: View {
                 Image(systemName: "wrench.and.screwdriver").font(.system(size: 9))
                 Text(item.text).lineLimit(1).truncationMode(.tail)
             }
-            .font(.system(size: 11, design: .monospaced))
-            .foregroundStyle(.secondary)
+            .font(.system(size: 10.5, design: .monospaced))
+            .foregroundStyle(.tertiary)
             .padding(.leading, 4)
         case .user:
             HStack {
                 Spacer(minLength: 40)
-                bubble(Color.accentColor.opacity(0.22), lines: 6)
+                bubble(fill: Color.accentColor.opacity(0.22))
             }
         case .assistant:
-            HStack {
-                bubble(Color.primary.opacity(0.07), lines: 14)
-                Spacer(minLength: 16)
+            VStack(alignment: .leading, spacing: 4) {
+                if waiting {
+                    Label("Waiting for you", systemImage: "circle.fill")
+                        .labelStyle(WaitingLabelStyle())
+                }
+                bubble(fill: waiting ? Color.orange.opacity(0.10) : Color.primary.opacity(0.06))
+                    .overlay(RoundedRectangle(cornerRadius: 10)
+                        .stroke(waiting ? Color.orange.opacity(0.7) : Color.clear, lineWidth: 1))
             }
         }
     }
 
-    /// Long messages are cut to a few lines; click to see all of it.
-    private func bubble(_ fill: Color, lines: Int) -> some View {
-        Text(MessageBubble.markdown(item.text))
-            .font(.system(size: 12))
-            .lineLimit(expanded ? nil : lines)
-            .textSelection(.enabled)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(RoundedRectangle(cornerRadius: 10).fill(fill))
-            .onTapGesture(count: 2) { expanded.toggle() }
-            .help(expanded ? "Double-click to shorten" : "Double-click to show all")
+    private var isLong: Bool { item.text.count > 600 || item.text.filter { $0 == "\n" }.count > 14 }
+
+    private func bubble(fill: Color) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            MarkdownView(text: item.text)
+                .frame(maxHeight: isLong && !expanded ? Self.collapsedHeight : nil, alignment: .top)
+                .clipped()
+                .overlay(alignment: .bottom) {
+                    if isLong && !expanded {
+                        LinearGradient(colors: [fill.opacity(0), fill], startPoint: .top, endPoint: .bottom)
+                            .frame(height: 28)
+                            .allowsHitTesting(false)
+                    }
+                }
+            if isLong {
+                Button(expanded ? "Show less" : "Show more") { expanded.toggle() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 10).fill(fill))
+    }
+}
+
+private struct WaitingLabelStyle: LabelStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 5) {
+            configuration.icon.font(.system(size: 6)).foregroundStyle(Color.orange)
+            configuration.title.font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Color.orange)
+        }
+        .padding(.leading, 4)
     }
 }

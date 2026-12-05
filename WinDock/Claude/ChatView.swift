@@ -160,9 +160,10 @@ struct MessageBubble: View {
             Group {
                 if message.role == .assistant && message.text.isEmpty && isStreaming {
                     ProgressView().controlSize(.small)
+                } else if message.role == .error {
+                    Text(message.text).textSelection(.enabled)
                 } else {
-                    Text(Self.markdown(message.text))
-                        .textSelection(.enabled)
+                    MarkdownView(text: message.text, fontSize: 13)
                 }
             }
             .font(.system(size: 13))

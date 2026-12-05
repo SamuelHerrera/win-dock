@@ -233,7 +233,8 @@ final class ChatSession: ObservableObject, Identifiable {
         if !sawOutput, let index = streamingIndex, index < messages.count {
             let reason = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             messages[index] = ChatMessage(role: .error, text: status == 15 ? "Stopped." :
-                (reason.isEmpty ? "Claude exited with status \(status)." : String(reason.suffix(400))))
+                (reason.isEmpty ? (status == 0 ? "Claude gave no answer. Try rephrasing." : "Claude exited with status \(status).")
+                                 : String(reason.suffix(400))))
         }
         finishStreaming()
     }
