@@ -186,13 +186,24 @@ final class AgentStatusService: ObservableObject {
         didSet { UserDefaults.standard.set(mutedUntil?.timeIntervalSince1970, forKey: "agentInboxMutedUntil") }
     }
 
-    private var dismissedAt: [String: Date] = [:]
+    /// Dismissed chips stay hidden across restarts (the event log is replayed on launch) until the
+    /// session does something new.
+    private var dismissedAt: [String: Date] = [:] {
+        didSet {
+            UserDefaults.standard.set(dismissedAt.mapValues { $0.timeIntervalSince1970 }, forKey: Self.dismissedKey)
+        }
+    }
+    private static let dismissedKey = "agentChipsDismissedAt"
     private var reader: AgentEventReader?
     private var tickTask: Task<Void, Never>?
 
     private init() {
         let muted = UserDefaults.standard.double(forKey: "agentInboxMutedUntil")
         mutedUntil = muted > Date().timeIntervalSince1970 ? Date(timeIntervalSince1970: muted) : nil
+        // Events older than a day are ignored anyway, so older dismissals can go.
+        let saved = UserDefaults.standard.dictionary(forKey: Self.dismissedKey) as? [String: Double] ?? [:]
+        let cutoff = Date().addingTimeInterval(-24 * 3600)
+        dismissedAt = saved.mapValues { Date(timeIntervalSince1970: $0) }.filter { $0.value > cutoff }
     }
 
     func start() {
