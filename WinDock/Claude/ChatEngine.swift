@@ -114,6 +114,10 @@ final class ChatSession: ObservableObject, Identifiable {
     static let showStepsKey = "askShowSteps"
     private var showsSteps: Bool { UserDefaults.standard.bool(forKey: Self.showStepsKey) }
     @Published var context: ChatContext?
+    /// What the user is typing: kept here, not in the view, so closing the panel (a click elsewhere) keeps it.
+    @Published var draft = "" { didSet { if draft != oldValue { onChange?() } } }
+    /// Files and pasted images to send with the next message, as paths Claude can open with its tools.
+    @Published var attachments: [URL] = [] { didSet { if attachments != oldValue { onChange?() } } }
     /// Called after anything worth saving changes.
     var onChange: (() -> Void)?
 
@@ -151,10 +155,43 @@ final class ChatSession: ObservableObject, Identifiable {
         finishStreaming()
     }
 
-    func send(_ raw: String) {
-        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !isStreaming else { return }
-        messages.append(ChatMessage(role: .user, text: text))
+    func attach(_ urls: [URL]) {
+        let new = urls.filter { url in !attachments.contains { $0.standardizedFileURL == url.standardizedFileURL } }
+        if !new.isEmpty { attachments += new }
+    }
+
+    /// Saves pasted or dropped image data as a PNG under Chats/Attachments and returns its file.
+    nonisolated static func saveImage(_ data: Data) -> URL? {
+        guard let image = NSImage(data: data), let tiff = image.tiffRepresentation,
+              let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) else { return nil }
+        let folder = ClaudeCLI.chatsDir.appendingPathComponent("Attachments", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+        let url = folder.appendingPathComponent("pasted-\(stamp)-\(UUID().uuidString.prefix(4)).png")
+        do { try png.write(to: url, options: .atomic) } catch { return nil }
+        return url
+    }
+
+    var canSend: Bool {
+        !isStreaming && (!draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
+    }
+
+    /// Sends the draft and the attachments, then clears both.
+    func sendDraft() {
+        guard canSend else { return }
+        let text = draft
+        let files = attachments
+        draft = ""
+        attachments = []
+        send(text, files: files)
+    }
+
+    func send(_ raw: String, files: [URL] = []) {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty || !files.isEmpty, !isStreaming else { return }
+        if text.isEmpty { text = files.count == 1 ? "Look at this file." : "Look at these files." }
+        let shown = files.isEmpty ? text : text + "\n\n" + files.map { "📎 " + $0.lastPathComponent }.joined(separator: "\n")
+        messages.append(ChatMessage(role: .user, text: shown))
         if title == Self.defaultTitle {
             title = text.count > 32 ? String(text.prefix(31)) + "…" : text
         }
@@ -165,6 +202,10 @@ final class ChatSession: ObservableObject, Identifiable {
         }
 
         var prompt = text
+        if !files.isEmpty {
+            prompt += "\n\nAttached files (open them with your tools; Read shows images):\n"
+                + files.map { "- " + $0.path }.joined(separator: "\n")
+        }
         if let context, context != lastSentContext {
             prompt = context.promptLine + "\n\n" + text
             lastSentContext = context
@@ -315,12 +356,20 @@ final class ChatSession: ObservableObject, Identifiable {
         var title: String
         var messages: [ChatMessage]
         var claudeSessionID: String?
+        var draft: String?
+        var attachments: [String]?
     }
 
-    var stored: Stored { Stored(id: id, title: title, messages: messages, claudeSessionID: claudeSessionID) }
+    var stored: Stored {
+        Stored(id: id, title: title, messages: messages, claudeSessionID: claudeSessionID,
+               draft: draft.isEmpty ? nil : draft, attachments: attachments.isEmpty ? nil : attachments.map(\.path))
+    }
 
     convenience init(_ stored: Stored) {
         self.init(id: stored.id, title: stored.title, messages: stored.messages, claudeSessionID: stored.claudeSessionID)
+        draft = stored.draft ?? ""
+        attachments = (stored.attachments ?? []).map { URL(fileURLWithPath: $0) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     func continueInClaudeCode() {

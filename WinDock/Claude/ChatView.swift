@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 
 /// The chat used by the Ask panel (A), docked panels (D) and popped-out chat windows.
 struct ChatView: View {
@@ -12,8 +13,10 @@ struct ChatView: View {
     var onMinimize: (() -> Void)? = nil
     var onClose: (() -> Void)? = nil
 
-    @State private var draft = ""
     @FocusState private var inputFocused: Bool
+    @State private var dropTargeted = false
+    @State private var window = WindowHolder()
+    @State private var pasteMonitor: Any?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -23,8 +26,53 @@ struct ChatView: View {
             Divider()
             input
         }
-        .onAppear { inputFocused = true }
+        .background(WindowReader(holder: window))
+        .overlay {
+            if dropTargeted {
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.08)))
+                    .overlay(Label("Drop to attach", systemImage: "paperclip")
+                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.accentColor))
+                    .padding(4)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onDrop(of: ChatAttachments.dropTypes, isTargeted: $dropTargeted) { providers in
+            ChatAttachments.load(providers) { chat.attach($0) }
+            return true
+        }
+        .onAppear {
+            inputFocused = true
+            installPasteMonitor()
+            // Focusing selects the whole field; put the caret after a kept draft so typing continues it.
+            let holder = window
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                guard let editor = holder.window?.firstResponder as? NSTextView else { return }
+                editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
+            }
+        }
+        .onDisappear {
+            if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
+            pasteMonitor = nil
+        }
         .onExitCommand { (onMinimize ?? onClose)?() }
+    }
+
+    /// ⌘V with an image or copied files on the clipboard attaches them; plain text pastes as usual.
+    private func installPasteMonitor() {
+        guard pasteMonitor == nil else { return }
+        let holder = window
+        let chat = chat
+        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.window != nil, event.window === holder.window,
+                  event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                  event.charactersIgnoringModifiers?.lowercased() == "v" else { return event }
+            let files = ChatAttachments.fromPasteboard(.general)
+            guard !files.isEmpty else { return event }
+            chat.attach(files)
+            return nil
+        }
     }
 
     private var header: some View {
@@ -66,8 +114,26 @@ struct ChatView: View {
     }
 
     private var input: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !chat.attachments.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(chat.attachments, id: \.self) { url in
+                            AttachmentChip(url: url) { chat.attachments.removeAll { $0 == url } }
+                        }
+                    }
+                }
+            }
+            inputRow
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
+        .padding(10)
+    }
+
+    private var inputRow: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            TextField("Ask anything…", text: $draft, axis: .vertical)
+            TextField("Ask anything…", text: $chat.draft, axis: .vertical)
                 .textFieldStyle(.plain)
                 .lineLimit(1...6)
                 .focused($inputFocused)
@@ -83,20 +149,116 @@ struct ChatView: View {
                     Image(systemName: "arrow.up.circle.fill").font(.system(size: 18))
                 }
                 .buttonStyle(.plain)
-                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!chat.canSend)
                 .help("Send (Return)")
             }
         }
-        .padding(8)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(0.06)))
-        .padding(10)
     }
 
-    private func send() {
-        let text = draft
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !chat.isStreaming else { return }
-        draft = ""
-        chat.send(text)
+    private func send() { chat.sendDraft() }
+}
+
+/// Reads dropped or pasted files and images into file URLs for a chat.
+enum ChatAttachments {
+    static let dropTypes: [UTType] = [.fileURL, .image]
+
+    /// Copied files (Finder) first, else image data (a screenshot) saved as a PNG; nothing for plain text.
+    @MainActor
+    static func fromPasteboard(_ pasteboard: NSPasteboard) -> [URL] {
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self],
+                                             options: [.urlReadingFileURLsOnly: true]) as? [URL], !urls.isEmpty {
+            return urls
+        }
+        let imageTypes: [NSPasteboard.PasteboardType] = [.png, .tiff]
+        guard pasteboard.availableType(from: imageTypes) != nil,
+              let type = pasteboard.availableType(from: imageTypes),
+              let data = pasteboard.data(forType: type),
+              let url = ChatSession.saveImage(data) else { return [] }
+        return [url]
+    }
+
+    static func load(_ providers: [NSItemProvider], into attach: @escaping @MainActor ([URL]) -> Void) {
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                    guard let url, url.isFileURL else { return }
+                    DispatchQueue.main.async { MainActor.assumeIsolated { attach([url]) } }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                    guard let data, let url = ChatSession.saveImage(data) else { return }
+                    DispatchQueue.main.async { MainActor.assumeIsolated { attach([url]) } }
+                }
+            }
+        }
+    }
+}
+
+/// An attached file above the input: a thumbnail for images, the file's icon otherwise, and a remove button.
+struct AttachmentChip: View {
+    let url: URL
+    let onRemove: () -> Void
+
+    private var thumbnail: NSImage {
+        if let type = UTType(filenameExtension: url.pathExtension), type.conforms(to: .image),
+           let image = NSImage(contentsOf: url) { return image }
+        return NSWorkspace.shared.icon(forFile: url.path)
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(nsImage: thumbnail)
+                .resizable()
+                .aspectRatio(contentMode: .fill)
+                .frame(width: 24, height: 24)
+                .clipShape(RoundedRectangle(cornerRadius: 4))
+            Text(url.lastPathComponent)
+                .font(.system(size: 11))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 120, alignment: .leading)
+            Button(action: onRemove) {
+                Image(systemName: "xmark").font(.system(size: 8, weight: .bold))
+                    .frame(width: 14, height: 14).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Remove")
+            .accessibilityLabel("Remove \(url.lastPathComponent)")
+        }
+        .padding(.leading, 3)
+        .padding(.trailing, 4)
+        .padding(.vertical, 3)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.08)))
+        .help(url.path)
+        .onTapGesture(count: 2) { NSWorkspace.shared.open(url) }
+    }
+}
+
+/// Lets a SwiftUI view know its window (the paste monitor only acts on keys typed in this chat's window).
+final class WindowHolder {
+    weak var window: NSWindow?
+}
+
+struct WindowReader: NSViewRepresentable {
+    let holder: WindowHolder
+
+    func makeNSView(context: Context) -> NSView {
+        let view = ReaderView()
+        view.holder = holder
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        holder.window = nsView.window
+    }
+
+    final class ReaderView: NSView {
+        var holder: WindowHolder?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            holder?.window = window
+        }
     }
 }
 

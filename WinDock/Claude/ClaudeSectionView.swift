@@ -34,6 +34,7 @@ struct ClaudeSectionView: View {
 struct AskButton: View {
     @ObservedObject private var ui = ClaudeUI.shared
     @AppStorage("dockSize") private var dockSize: DockSize = .medium
+    @State private var dropTargeted = false
 
     var body: some View {
         Button { ui.toggleAsk() } label: {
@@ -44,12 +45,22 @@ struct AskButton: View {
             .foregroundStyle(claudeClay)
             .padding(.horizontal, 10)
             .frame(height: dockSize.isCompact ? 24 : 28)
-            .background(Capsule().fill(claudeClay.opacity(ui.askPresented ? 0.25 : 0.12)))
+            .background(Capsule().fill(claudeClay.opacity(ui.askPresented || dropTargeted ? 0.25 : 0.12)))
             .overlay(Capsule().stroke(claudeClay.opacity(0.6), lineWidth: 1))
             .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .help("Ask Claude (⌥Space)")
+        .help("Ask Claude (⌥Space) · drop files or paste images to attach")
+        // Dragging files over the button opens the panel, so they can be dropped into the chat;
+        // dropping on the button itself attaches them too.
+        .onDrop(of: ChatAttachments.dropTypes, isTargeted: $dropTargeted) { providers in
+            ChatAttachments.load(providers) { ChatStore.shared.askChat.attach($0) }
+            if !ui.askPresented { ui.toggleAsk() }
+            return true
+        }
+        .onChange(of: dropTargeted) { _, targeted in
+            if targeted && !ui.askPresented { ui.toggleAsk() }
+        }
         .popover(isPresented: $ui.askPresented, arrowEdge: .top) {
             AskPanelView()
         }
