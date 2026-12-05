@@ -2,7 +2,7 @@ import AppKit
 
 /// What the taskbar's right section shows. One mode at a time, picked in Settings › Claude.
 enum ClaudeSectionMode: String, CaseIterable, Identifiable {
-    case off, ask, sessions, inbox, panels, command
+    case off, hub, ask, sessions, inbox, panels, command
 
     static let settingKey = "claudeSectionMode"
 
@@ -11,6 +11,7 @@ enum ClaudeSectionMode: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .off: return "Off"
+        case .hub: return "Ask + agent sessions"
         case .ask: return "A · Ask panel"
         case .sessions: return "B · Agent sessions as taskbar items"
         case .inbox: return "C · Agent inbox"
@@ -22,6 +23,7 @@ enum ClaudeSectionMode: String, CaseIterable, Identifiable {
     var summary: String {
         switch self {
         case .off: return "Nothing on the right of the taskbar."
+        case .hub: return "The Ask button (⌥Space), plus a chip per Claude Code / Codex session with its title. Click a chip to read the session in a panel; open it in its app from there."
         case .ask: return "An Ask button (⌥Space) opens a quick chat with the front window as context."
         case .sessions: return "Each Claude Code / Codex session that is working, waiting for you or just finished gets a chip."
         case .inbox: return "One button with a count of agents waiting for you; click for the list."
@@ -31,7 +33,7 @@ enum ClaudeSectionMode: String, CaseIterable, Identifiable {
     }
 
     /// Modes fed by the Claude Code / Codex hooks.
-    var usesAgentFeed: Bool { self == .sessions || self == .inbox || self == .command }
+    var usesAgentFeed: Bool { self == .hub || self == .sessions || self == .inbox || self == .command }
 
     static var current: ClaudeSectionMode {
         ClaudeSectionMode(rawValue: UserDefaults.standard.string(forKey: settingKey) ?? "") ?? .off
@@ -109,6 +111,17 @@ enum ClaudeCLI {
         var error: NSDictionary?
         NSAppleScript(source: script)?.executeAndReturnError(&error)
         if let error { AppLogger.shared.error("Terminal launch failed: \(error)") }
+    }
+
+    /// The button label for opening a session where it runs.
+    static func openLabel(_ session: AgentSession) -> String {
+        if session.hostSessionID?.hasPrefix("local_") == true { return "Open in Claude" }
+        switch session.hostBundleID {
+        case "com.openai.codex": return "Open in Codex"
+        case "com.mitchellh.ghostty": return "Open in Ghostty"
+        case "com.apple.Terminal": return "Open in Terminal"
+        default: return session.agent == .claude ? "Resume in terminal" : "Open"
+        }
     }
 
     /// Opens a Claude Code chat session (from `claude -p`) interactively in the terminal.

@@ -10,6 +10,11 @@ struct ClaudeSectionView: View {
     var body: some View {
         switch ui.mode {
         case .off: EmptyView()
+        case .hub:
+            HStack(spacing: 6) {
+                AgentChipsView(limit: 4, opensPanels: true)
+                AskButton()
+            }
         case .ask: AskButton()
         case .sessions: AgentChipsView(limit: 5)
         case .inbox: InboxButton()
@@ -103,21 +108,24 @@ func agentStateLabel(_ state: AgentState) -> String {
 
 struct AgentChipsView: View {
     let limit: Int
+    /// Ask + sessions: a click shows the session in a panel instead of switching to its app.
+    var opensPanels = false
     @ObservedObject private var service = AgentStatusService.shared
+    @AppStorage("dockSize") private var dockSize: DockSize = .medium
     @State private var showOverflow = false
 
     var body: some View {
         let chips = service.chips
         HStack(spacing: 4) {
             ForEach(Self.shown(chips, limit: limit)) { session in
-                AgentChip(session: session)
+                AgentChip(session: session, opensPanel: opensPanels)
             }
             if chips.count > limit {
                 Button { showOverflow.toggle() } label: {
                     Text("+\(chips.count - limit)")
                         .font(.system(size: 11, weight: .semibold))
                         .padding(.horizontal, 8)
-                        .frame(height: 24)
+                        .frame(height: AgentChip.height(dockSize))
                         .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.08)))
                 }
                 .buttonStyle(.plain)
@@ -142,42 +150,77 @@ extension AgentChipsView {
 
 struct AgentChip: View {
     let session: AgentSession
+    var opensPanel = false
     @ObservedObject private var service = AgentStatusService.shared
+    @ObservedObject private var panels = SessionPanelManager.shared
+    @AppStorage("dockSize") private var dockSize: DockSize = .medium
     @State private var hovering = false
     @State private var hoveringCard = false
     @State private var showCard = false
     @State private var cardTask: Task<Void, Never>?
 
+    /// Two lines (project, then the session's title) fit in every taskbar size.
+    static func height(_ size: DockSize) -> CGFloat { size.isCompact ? 30 : 36 }
+
+    private var panelOpen: Bool { opensPanel && panels.isOpen(session.id) }
+
     var body: some View {
-        Button { service.open(session) } label: {
-            HStack(spacing: 5) {
+        Button(action: click) {
+            HStack(spacing: 6) {
                 AgentStatusIcon(state: session.state)
-                Text(session.project)
-                    .font(.system(size: 12, weight: session.state == .needsYou ? .semibold : .regular))
-                    .lineLimit(1)
-                    .frame(maxWidth: 110)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(session.project)
+                        .font(.system(size: 11.5, weight: session.state == .needsYou ? .bold : .semibold))
+                    if !session.subtitle.isEmpty {
+                        Text(session.subtitle)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .lineLimit(1)
+                .frame(maxWidth: 150, alignment: .leading)
             }
             .padding(.horizontal, 8)
-            .frame(height: 24)
+            .frame(height: Self.height(dockSize))
             .background(RoundedRectangle(cornerRadius: 6).fill(background))
-            .overlay(RoundedRectangle(cornerRadius: 6)
-                .stroke(session.state == .needsYou ? Color.orange.opacity(0.8) : Color.clear, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(border, lineWidth: 1))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(session.project), \(agentStateLabel(session.state))")
-        .onHover { hovering = $0; updateCard() }
+        .help(opensPanel ? "\(session.project): \(session.subtitle)" : "")
+        .accessibilityLabel("\(session.project), \(session.subtitle), \(agentStateLabel(session.state))")
+        .onHover { hovering = $0; if !opensPanel { updateCard() } }
         .popover(isPresented: $showCard, arrowEdge: .top) {
             AgentCard(session: session, onClose: { showCard = false })
                 .onHover { hoveringCard = $0; updateCard() }
         }
         .contextMenu {
-            Button("Open session") { service.open(session) }
+            if opensPanel {
+                Button(panelOpen ? "Close panel" : "Show panel") { panels.toggle(session) }
+            }
+            Button(ClaudeCLI.openLabel(session)) { service.open(session) }
             Button("Open folder") { service.openFolder(session) }
                 .disabled(session.cwd.isEmpty)
             Divider()
-            Button("Dismiss") { service.dismiss(session) }
+            Button("Dismiss") {
+                panels.hide(session.id)
+                service.dismiss(session)
+            }
         }
+    }
+
+    private func click() {
+        if opensPanel {
+            panels.toggle(session)
+        } else {
+            service.open(session)
+        }
+    }
+
+    private var border: Color {
+        if session.state == .needsYou { return Color.orange.opacity(0.8) }
+        if panelOpen { return Color.primary.opacity(0.35) }
+        return Color.clear
     }
 
     private var background: Color {

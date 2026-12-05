@@ -36,7 +36,7 @@ struct ClaudeSettingsTab: View {
                 }
             }
 
-            Section("Agent hooks (B, C, E)") {
+            Section("Agent hooks (Ask + sessions, B, C, E)") {
                 statusRow("Hook script", ok: hookStatus.script, detail: AgentHookInstaller.scriptURL.path)
                 statusRow("Claude Code", ok: hookStatus.claude, detail: "~/.claude/settings.json")
                 if AgentHookInstaller.codexInstalled {

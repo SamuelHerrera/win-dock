@@ -85,11 +85,12 @@ final class ClaudeUI: ObservableObject {
         askPresented = false
         commandPresented = false
         ChatPanelManager.shared.hideAll()
+        if mode != .hub { SessionPanelManager.shared.hideAll() }
         GlobalHotKeys.shared.unregister(id: HotKey.ask.rawValue)
         GlobalHotKeys.shared.unregister(id: HotKey.command.rawValue)
         hotKeyProblem = nil
         switch mode {
-        case .ask:
+        case .ask, .hub:
             if !GlobalHotKeys.shared.register(id: HotKey.ask.rawValue, keyCode: kVK_Space, modifiers: optionKey,
                                               action: { ClaudeUI.shared.toggleAsk() }) {
                 hotKeyProblem = "⌥Space is taken by another app; use the Ask button."

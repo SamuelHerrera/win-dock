@@ -20,6 +20,11 @@ struct AgentSession: Identifiable, Equatable {
     var pid: Int32?
     var state: AgentState = .done
     var detail: String = ""
+    /// The session's name (Claude Code's title for it), if it has one yet.
+    var title: String = ""
+    /// What the user last asked it.
+    var lastPrompt: String = ""
+    var transcriptPath: String = ""
     /// False until the user has prompted it: an idle session that was only opened is not shown.
     var hasActivity = false
     var firstActivity: Date
@@ -28,6 +33,12 @@ struct AgentSession: Identifiable, Equatable {
 
     var project: String {
         cwd.isEmpty ? String(sessionID.prefix(8)) : URL(fileURLWithPath: cwd).lastPathComponent
+    }
+
+    /// Second line of a chip: the session's title, else what it was last asked.
+    var subtitle: String {
+        let text = title.isEmpty ? lastPrompt : title
+        return text.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
     }
 
     var hostName: String {
@@ -60,6 +71,8 @@ struct AgentEvent: Decodable {
     var asks: Bool?
     var prompt: String?
     var transcript: String?
+    /// Not written by the hook: filled in from the transcript by the reader.
+    var title: String?
 }
 
 /// Follows agents/events.jsonl on a background queue and hands new events to the main actor.
@@ -69,6 +82,7 @@ final class AgentEventReader: @unchecked Sendable {
     private var source: DispatchSourceFileSystemObject?
     private var offset: UInt64 = 0
     private var remainder = Data()
+    private var titleCache: [String: String] = [:]
     private let onEvents: ([AgentEvent]) -> Void
 
     init(url: URL, onEvents: @escaping ([AgentEvent]) -> Void) {
@@ -142,12 +156,48 @@ final class AgentEventReader: @unchecked Sendable {
                 events[index].asks = text.trimmingCharacters(in: .whitespacesAndNewlines).hasSuffix("?")
             }
         }
+        // Session titles live in the transcripts; read them once per session per batch, off the main thread.
+        var lastIndex: [String: Int] = [:]
+        for (index, event) in events.enumerated() where !(event.transcript ?? "").isEmpty {
+            lastIndex[event.session ?? ""] = index
+        }
+        for index in lastIndex.values {
+            let path = events[index].transcript ?? ""
+            let kind = events[index].event ?? ""
+            if let cached = titleCache[path], kind != "Stop", kind != "UserPromptSubmit" {
+                events[index].title = cached
+            } else if let title = Self.sessionTitle(transcriptPath: path) {
+                titleCache[path] = title
+                events[index].title = title
+            }
+        }
         // Keep the log small: everything up to here is applied, so start it over.
         if offset > 2_000_000 && remainder.isEmpty {
             truncate(url.path, 0)
             offset = 0
         }
         if !events.isEmpty { onEvents(events) }
+    }
+
+    /// The title Claude Code keeps for a session (the name shown in the Claude app), from the transcript's tail.
+    static func sessionTitle(transcriptPath: String) -> String? {
+        guard !transcriptPath.isEmpty, let handle = FileHandle(forReadingAtPath: transcriptPath) else { return nil }
+        defer { try? handle.close() }
+        let size = (try? handle.seekToEnd()) ?? 0
+        try? handle.seek(toOffset: size > 524_288 ? size - 524_288 : 0)
+        let data = handle.readDataToEndOfFile()
+        let keys: [(marker: String, field: String)] = [
+            ("\"type\":\"custom-title\"", "customTitle"), ("\"type\":\"agent-name\"", "agentName"),
+            ("\"type\":\"summary\"", "summary"),
+        ]
+        for line in data.split(separator: 0x0A).reversed() {
+            guard line.count < 4096, let text = String(data: Data(line), encoding: .utf8),
+                  let key = keys.first(where: { text.contains($0.marker) }),
+                  let object = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  let title = object[key.field] as? String, !title.isEmpty else { continue }
+            return title
+        }
+        return nil
     }
 
     /// The last assistant text in a Claude Code transcript (only its tail is read).
@@ -194,6 +244,8 @@ final class AgentStatusService: ObservableObject {
         }
     }
     private static let dismissedKey = "agentChipsDismissedAt"
+    /// Sessions whose panel is open stay on the taskbar even after a finished chip would fade.
+    @Published var pinnedIDs: Set<String> = []
     private var reader: AgentEventReader?
     private var tickTask: Task<Void, Never>?
 
@@ -229,6 +281,7 @@ final class AgentStatusService: ObservableObject {
         sessions.values.filter { s in
             guard isVisible(s) else { return false }
             return s.state != .done || now.timeIntervalSince(s.stateSince) < Self.doneChipLifetime
+                || pinnedIDs.contains(s.id)
         }
         .sorted { $0.firstActivity < $1.firstActivity }
     }
@@ -276,6 +329,7 @@ final class AgentStatusService: ObservableObject {
         s.hostBundleID = Bundle.main.bundleIdentifier
         s.state = .working
         s.detail = prompt
+        s.lastPrompt = prompt
         s.hasActivity = true
         sessions[id] = s
         scheduleTick()
@@ -325,6 +379,8 @@ final class AgentStatusService: ObservableObject {
             if let host = event.host, !host.isEmpty { s.hostBundleID = host }
             if let hostSession = event.hostSession, !hostSession.isEmpty { s.hostSessionID = hostSession }
             if let pid = event.pid.flatMap({ Int32($0) }) { s.pid = pid }
+            if let path = event.transcript, !path.isEmpty { s.transcriptPath = path }
+            if let title = event.title, !title.isEmpty { s.title = title }
             s.updatedAt = max(s.updatedAt, date)
 
             func set(_ state: AgentState, _ detail: String?) {
@@ -339,6 +395,7 @@ final class AgentStatusService: ObservableObject {
 
             switch kind {
             case "UserPromptSubmit":
+                if let prompt = event.prompt, !prompt.isEmpty { s.lastPrompt = prompt }
                 set(.working, event.prompt)
             case "PreToolUse":
                 let question = event.question ?? ""
