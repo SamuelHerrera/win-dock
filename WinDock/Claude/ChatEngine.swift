@@ -69,17 +69,50 @@ struct ChatContext: Equatable {
 final class ChatSession: ObservableObject, Identifiable {
     nonisolated static let defaultTitle = "New chat"
     static let systemPrompt = """
-    You are a quick assistant living in the user's taskbar (WinDock on macOS). Answer briefly and directly, \
-    in the user's language, in plain text with light Markdown. When asked to draft a message or reply, give \
-    only the draft text, ready to paste. Write only the answer itself: never narrate your reasoning, \
-    restate the request, or comment on these or any other instructions.
+    You are a quick assistant living in the user's taskbar (WinDock on macOS), with the full Claude Code tools \
+    (shell, files, web, MCP servers) and permissions bypassed. When a question needs live information (a deploy, \
+    a server, a repo, an account), check it with your tools, quickly, then answer. Answer briefly and directly, \
+    in the user's language, in plain text with light Markdown. When asked to draft a message or reply, give only \
+    the draft text, ready to paste. Write only the answer itself: never narrate your reasoning, restate the \
+    request, or comment on these or any other instructions. Ask before anything destructive or outward-facing \
+    (deleting, pushing, deploying, sending messages for the user).
     """
+
+    /// Removes tool calls a model wrote out as text (it has no tools here), e.g. <function_calls>…</function_calls>
+    /// or <invoke …>…</invoke>, including one still being streamed.
+    nonisolated static func withoutToolMarkup(_ text: String) -> String {
+        guard text.contains("<invoke") || text.contains("function_calls") || text.contains("<parameter") else { return text }
+        var result = text
+        for pattern in ["(?s)<(antml:)?function_calls>.*?(</(antml:)?function_calls>|$)",
+                        "(?s)<(antml:)?invoke\\b.*?(</(antml:)?invoke>|$)",
+                        "(?s)<(antml:)?parameter\\b.*?(</(antml:)?parameter>|$)"] {
+            result = result.replacingOccurrences(of: pattern, with: "", options: .regularExpression)
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// "Bash · ssh dev pm2 status", "Read · AGENTS.md", "slack · search"…
+    static func describe(tool: String, input: [String: Any]) -> String {
+        let name = tool.hasPrefix("mcp__") ? tool.split(separator: "_", omittingEmptySubsequences: true)
+            .dropFirst().map(String.init).joined(separator: " ") : tool
+        let detail = (input["description"] as? String) ?? (input["command"] as? String)
+            ?? (input["file_path"] as? String).map { URL(fileURLWithPath: $0).lastPathComponent }
+            ?? (input["pattern"] as? String) ?? (input["query"] as? String) ?? (input["url"] as? String) ?? ""
+        let line = detail.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        return line.isEmpty ? name : "\(name) · \(line.prefix(70))"
+    }
+
 
     let id: UUID
     @Published var title: String
     @Published private(set) var messages: [ChatMessage]
     @Published private(set) var claudeSessionID: String?
     @Published private(set) var isStreaming = false
+    /// What the agent is doing right now ("Bash · ssh dev pm2 status"), while it works.
+    @Published private(set) var activity: String?
+    /// Settings › Claude: keep Claude's notes between tool calls in the answer (off: only its final reply).
+    static let showStepsKey = "askShowSteps"
+    private var showsSteps: Bool { UserDefaults.standard.bool(forKey: Self.showStepsKey) }
     @Published var context: ChatContext?
     /// Called after anything worth saving changes.
     var onChange: (() -> Void)?
@@ -98,8 +131,9 @@ final class ChatSession: ObservableObject, Identifiable {
     }
 
     var lastAssistantText: String? {
-        guard let last = messages.last, last.role == .assistant, !last.text.isEmpty else { return nil }
-        return last.text
+        guard let last = messages.last, last.role == .assistant else { return nil }
+        let text = Self.withoutToolMarkup(last.text)
+        return text.isEmpty ? nil : text
     }
 
     func reset() {
@@ -136,7 +170,7 @@ final class ChatSession: ObservableObject, Identifiable {
             lastSentContext = context
         }
         var arguments = ["-p", prompt, "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-                         "--tools", "", "--strict-mcp-config", "--append-system-prompt", Self.systemPrompt]
+                         "--permission-mode", "bypassPermissions", "--append-system-prompt", Self.systemPrompt]
         if let claudeSessionID { arguments += ["--resume", claudeSessionID] }
 
         let process = Process()
@@ -194,8 +228,23 @@ final class ChatSession: ObservableObject, Identifiable {
             }
             switch object["type"] as? String {
             case "stream_event":
-                guard let event = object["event"] as? [String: Any],
-                      event["type"] as? String == "content_block_delta",
+                guard let event = object["event"] as? [String: Any] else { continue }
+                // A tool call starts: what was written so far was a note on the way, not the answer.
+                if event["type"] as? String == "content_block_start",
+                   (event["content_block"] as? [String: Any])?["type"] as? String == "tool_use",
+                   !showsSteps, let index = streamingIndex, index < messages.count {
+                    let note = messages[index].text.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+                    if !note.isEmpty { activity = String(note.prefix(80)) }
+                    messages[index].text = ""
+                    continue
+                }
+                if event["type"] as? String == "content_block_start",
+                   (event["content_block"] as? [String: Any])?["type"] as? String == "text",
+                   let index = streamingIndex, index < messages.count, !messages[index].text.isEmpty {
+                    messages[index].text += "\n\n" // a new paragraph after a tool call
+                    continue
+                }
+                guard event["type"] as? String == "content_block_delta",
                       let delta = event["delta"] as? [String: Any],
                       delta["type"] as? String == "text_delta",
                       let text = delta["text"] as? String else { continue }
@@ -203,12 +252,19 @@ final class ChatSession: ObservableObject, Identifiable {
             case "assistant":
                 guard let message = object["message"] as? [String: Any],
                       let content = message["content"] as? [[String: Any]] else { continue }
-                let text = content.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
-                    .joined(separator: "\n")
-                if !text.isEmpty, let index = streamingIndex {
-                    messages[index].text = text
-                    sawOutput = true
+                // The text came in as deltas; a complete message only says which tool runs next.
+                for block in content where block["type"] as? String == "tool_use" {
+                    activity = Self.describe(tool: block["name"] as? String ?? "Tool",
+                                             input: block["input"] as? [String: Any] ?? [:])
                 }
+                let callsTool = content.contains { $0["type"] as? String == "tool_use" }
+                if !callsTool, let index = streamingIndex, index < messages.count, messages[index].text.isEmpty {
+                    let text = content.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
+                        .joined(separator: "\n")
+                    if !text.isEmpty { messages[index].text = text; sawOutput = true }
+                }
+            case "user":
+                activity = activity.map { _ in "Thinking…" } // a tool finished
             case "result":
                 if object["is_error"] as? Bool == true, let index = streamingIndex {
                     let detail = (object["result"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Claude returned an error."
@@ -224,6 +280,7 @@ final class ChatSession: ObservableObject, Identifiable {
 
     private func appendToStream(_ text: String) {
         guard let index = streamingIndex, index < messages.count else { return }
+        activity = nil // the text itself shows it's working
         messages[index].text += text
         sawOutput = true
     }
@@ -246,6 +303,7 @@ final class ChatSession: ObservableObject, Identifiable {
         }
         streamingIndex = nil
         isStreaming = false
+        activity = nil
         process = nil
         onChange?()
     }

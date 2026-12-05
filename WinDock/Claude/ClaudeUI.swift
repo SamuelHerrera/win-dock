@@ -144,8 +144,7 @@ final class ChatWindowManager: NSObject, NSWindowDelegate {
 
     func show(_ chat: ChatSession) {
         if let window = windows[chat.id] {
-            NSApp.activate(ignoringOtherApps: true)
-            window.makeKeyAndOrderFront(nil)
+            bringForward(window)
             return
         }
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 560),
@@ -162,8 +161,15 @@ final class ChatWindowManager: NSObject, NSWindowDelegate {
         window.setContentSize(NSSize(width: 460, height: 560))
         window.center()
         windows[chat.id] = window
-        NSApp.activate(ignoringOtherApps: true)
+        bringForward(window)
+    }
+
+    /// WinDock is a background app, so asking to become active can be refused while another app is in front;
+    /// the window is then ordered to the front regardless, so it never opens hidden behind that app.
+    private func bringForward(_ window: NSWindow) {
+        NSApp.activate()
         window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
     }
 
     func isShowing(_ chat: ChatSession) -> Bool { windows[chat.id]?.isVisible == true }

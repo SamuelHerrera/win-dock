@@ -13,6 +13,7 @@ struct ClaudeSectionView: View {
         case .hub:
             HStack(spacing: 6) {
                 AgentChipsView(limit: 7, opensPanels: true)
+                ScheduledButton()
                 AskButton()
             }
         case .ask: AskButton()
@@ -95,65 +96,61 @@ struct AgentStatusIcon: View {
     }
 }
 
-/// A session's environment icon in its colour, with the status on it: a turning ring while it works, an orange
-/// dot when it waits for you, a green check when it's done. Sessions outside an environment get a plain icon.
+/// A session's environment icon (Claude's own glyph) in its colour, with the status as a badge on its corner:
+/// a turning ring while it works, an orange dot when it waits for you, a green check when it's done.
 struct SessionChipIcon: View {
     let session: AgentSession
     var size: CGFloat = 20
-    @State private var spin = false
+    @ObservedObject private var bgTracker = BackgroundTaskTracker.shared
 
     private var tint: Color {
         guard let environment = session.environment else { return .secondary }
         return Self.color(environment.color)
     }
 
-    private var symbol: String {
-        if let environment = session.environment { return environment.symbol }
-        if session.isRecent { return "clock" }
+    /// Claude's icon name, and the SF Symbol drawn when Claude's icon font can't be read.
+    private var icon: (claude: String?, fallback: String) {
+        if let environment = session.environment { return (environment.icon, environment.symbol) }
+        if session.isRecent { return ("Clock", "clock") }
         switch session.hostBundleID {
-        case "com.openai.codex": return "chevron.left.forwardslash.chevron.right"
-        case Bundle.main.bundleIdentifier: return "bolt"
-        default: return "terminal"
+        case "com.openai.codex": return (nil, "chevron.left.forwardslash.chevron.right")
+        case Bundle.main.bundleIdentifier: return (nil, "bolt")
+        default: return (nil, "terminal")
         }
     }
 
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .fill(tint.opacity(session.environment == nil ? 0.12 : 0.22))
-            Image(systemName: symbol)
-                .font(.system(size: size * 0.52, weight: .semibold))
+                .fill(tint.opacity(session.environment == nil ? 0.12 : 0.2))
+            ClaudeIconView(name: icon.claude, fallback: icon.fallback, size: size * 0.68)
                 .foregroundStyle(tint)
-            if session.state == .working {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .trim(from: 0, to: 0.28)
-                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
-                    .padding(-2)
-                    .rotationEffect(.degrees(spin ? 360 : 0))
-                    .onAppear {
-                        withAnimation(.linear(duration: 1.1).repeatForever(autoreverses: false)) { spin = true }
-                    }
-                    .onDisappear { spin = false }
-            }
         }
         .frame(width: size, height: size)
         .overlay(alignment: .bottomTrailing) { badge.offset(x: 3, y: 3) }
+        .overlay(alignment: .topTrailing) {
+            let tasks = bgTracker.tasks(for: session)
+            if !tasks.isEmpty { BackgroundBadge(count: tasks.count).offset(x: 3, y: -4) }
+        }
         .accessibilityElement()
         .accessibilityLabel("\(session.project), \(agentStateLabel(session.state))")
     }
 
     @ViewBuilder
     private var badge: some View {
+        let plate = Color(nsColor: .windowBackgroundColor)
         switch session.state {
+        case .working:
+            SpinnerBadge().background(Circle().fill(plate).padding(-1.5))
         case .needsYou:
             Circle().fill(Color.orange).frame(width: 8, height: 8)
-                .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
+                .overlay(Circle().stroke(plate, lineWidth: 1.5))
         case .done:
             Image(systemName: "checkmark.circle.fill")
                 .font(.system(size: 9, weight: .bold))
                 .foregroundStyle(Color.white, Color.green)
-                .background(Circle().fill(Color(nsColor: .windowBackgroundColor)).padding(-1))
-        case .working, .idle:
+                .background(Circle().fill(plate).padding(-1))
+        case .idle:
             EmptyView()
         }
     }
@@ -174,6 +171,28 @@ struct SessionChipIcon: View {
         default: return .accentColor
         }
     }
+}
+
+/// Claude's "working" spinner: a blue arc turning on a faint track, sized for an icon's corner.
+struct SpinnerBadge: View {
+    var size: CGFloat = 9
+    @State private var spin = false
+
+    var body: some View {
+        ZStack {
+            Circle().stroke(Self.blue.opacity(0.25), lineWidth: 1.6)
+            Circle().trim(from: 0, to: 0.7)
+                .stroke(Self.blue, style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
+                .rotationEffect(.degrees(spin ? 360 : 0))
+        }
+        .frame(width: size, height: size)
+        .onAppear {
+            withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) { spin = true }
+        }
+        .accessibilityLabel("Working")
+    }
+
+    static let blue = Color(red: 0.29, green: 0.53, blue: 0.95)
 }
 
 func agentElapsed(_ from: Date, now: Date) -> String {
@@ -221,10 +240,14 @@ struct AgentChipsView: View {
                         .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.08)))
                 }
                 .buttonStyle(.plain)
+                .help("\(chips.count - limit) more session\(chips.count - limit == 1 ? "" : "s")")
                 .popover(isPresented: $showOverflow, arrowEdge: .top) { InboxListView() }
             }
         }
         .onAppear { service.start() }
+        .onChange(of: chips.map(\.transcriptPath), initial: true) { _, paths in
+            BackgroundTaskTracker.shared.watch(Set(paths))
+        }
     }
 }
 
@@ -246,6 +269,7 @@ struct AgentChip: View {
     var textWidth: CGFloat = 150
     @ObservedObject private var service = AgentStatusService.shared
     @ObservedObject private var panels = SessionPanelManager.shared
+    @ObservedObject private var bgTracker = BackgroundTaskTracker.shared
     @AppStorage("dockSize") private var dockSize: DockSize = .medium
     @State private var hovering = false
     @State private var hoveringCard = false
@@ -263,11 +287,13 @@ struct AgentChip: View {
         return session.project
     }
 
+    /// The project, then the same line the Claude app's sidebar shows (its summary of the last turn); terminal
+    /// and Codex sessions, which have no summary, show what they were last asked.
     private var chipSubtitle: String {
         var parts = [session.isRecent ? "Recent · \(session.project)" : session.project]
-        if !session.title.isEmpty, !session.lastPrompt.isEmpty {
-            parts.append(session.lastPrompt.split(whereSeparator: \.isNewline).first.map(String.init) ?? "")
-        }
+        let line = session.desktopLocalID != nil ? session.summary
+            : (session.title.isEmpty ? "" : session.lastPrompt)
+        if let first = line.split(whereSeparator: \.isNewline).first { parts.append(String(first)) }
         return parts.joined(separator: " · ")
     }
 
@@ -278,6 +304,12 @@ struct AgentChip: View {
     }
 
     private var panelOpen: Bool { opensPanel && panels.isOpen(session.id) }
+
+    private var backgroundHelp: String {
+        let tasks = bgTracker.tasks(for: session)
+        guard !tasks.isEmpty else { return "" }
+        return "\nRunning in the background:\n" + backgroundTasksHelp(tasks, now: service.now)
+    }
 
     var body: some View {
         Button(action: click) {
@@ -303,7 +335,7 @@ struct AgentChip: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .help(opensPanel ? "\(session.project): \(session.subtitle)\n\(clickHint)" : "")
+        .help(opensPanel ? "\(session.project): \(session.subtitle)\(backgroundHelp)\n\(clickHint)" : "")
         .accessibilityLabel("\(session.project), \(session.subtitle), \(agentStateLabel(session.state))")
         .onHover { hovering = $0; if !opensPanel { updateCard() } }
         .popover(isPresented: $showCard, arrowEdge: .top) {
@@ -394,12 +426,14 @@ struct AgentCard: View {
                     onClose?()
                     service.open(session)
                 }
+                .help(ClaudeCLI.openLabel(session))
                 .buttonStyle(.borderedProminent)
                 .tint(claudeClay)
                 Button("Hide") {
                     onClose?()
                     service.dismiss(session)
                 }
+                .help("Take it off the taskbar until the session does something new. Nothing is archived or stopped.")
                 .buttonStyle(.bordered)
             }
             .controlSize(.small)
@@ -457,6 +491,7 @@ struct InboxListView: View {
                 Spacer()
                 if service.isMuted {
                     Button("Unmute") { service.mute(for: 0) }.controlSize(.small)
+                        .help("Show the waiting count again")
                 } else {
                     Button("Mute 1 h") { service.mute(for: 3600) }.controlSize(.small)
                         .help("Hide the count for an hour; the list still fills")
@@ -499,6 +534,7 @@ struct InboxListView: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .help(showDone ? "Hide the sessions finished today" : "Show the sessions finished today")
                         if showDone {
                             ForEach(done) { InboxRow(session: $0, prominent: false, onOpen: onOpen) }
                         }
@@ -564,6 +600,7 @@ struct InboxRow: View {
                 onOpen?()
                 service.open(session)
             }
+            .help(ClaudeCLI.openLabel(session))
             .controlSize(.small)
             .buttonStyle(.borderedProminent)
             .tint(prominent ? claudeClay : .gray)
@@ -572,7 +609,9 @@ struct InboxRow: View {
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.primary.opacity(prominent ? 0.07 : 0.03)))
         .contextMenu {
             Button("Open folder") { service.openFolder(session) }.disabled(session.cwd.isEmpty)
+                .help("Show the session's folder in Finder")
             Button("Hide") { service.dismiss(session) }
+                .help("Take it off the taskbar until the session does something new. Nothing is archived or stopped.")
         }
     }
 }
@@ -779,6 +818,7 @@ struct CommandPopover: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help("\(Self.title(choice)): \(Self.subtitle(choice))")
     }
 
     private func projectPicker(current: URL?) -> some View {
@@ -789,6 +829,7 @@ struct CommandPopover: View {
                     Button(url.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")) { chosenProject = url }
                 }
             }
+            .help("The project folder the task runs in")
             .menuStyle(.borderlessButton)
             .fixedSize()
             .font(.system(size: 11))

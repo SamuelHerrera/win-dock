@@ -31,6 +31,8 @@ class DockWindow: NSPanel {
     private static var sharedAppManager: AppManager = AppManager()
     private var appManager: AppManager { DockWindow.sharedAppManager }
     private var windowObserver: NSObjectProtocol?
+    private var cursorClickMonitor: Any?
+    private var cursorActivationObserver: NSObjectProtocol?
     @AppStorage("dockSize") private var dockSize: DockSize = .medium
     @AppStorage("autoHide") private var autoHide = false
     @AppStorage("centerTaskbarIcons") private var centerTaskbarIcons = true
@@ -128,6 +130,34 @@ class DockWindow: NSPanel {
 
         setupDockView()
         setupTrackingArea()
+        watchCursorAfterClicks()
+    }
+
+    /// A click here often brings another app forward (a session chip, an app icon), and that app's window edge
+    /// sits right above the taskbar: macOS then shows its resize cursor over the taskbar until the mouse moves.
+    /// So after a click or an app switch, put the arrow back a few times while the switch settles.
+    private func watchCursorAfterClicks() {
+        guard !isPreview else { return }
+        cursorClickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseUp, .rightMouseUp, .otherMouseUp]) {
+            [weak self] event in
+            if event.window === self { self?.reassertArrow() }
+            return event
+        }
+        cursorActivationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reassertArrow() }
+        }
+    }
+
+    private func reassertArrow() {
+        for delay in [0.0, 0.08, 0.25, 0.5, 1.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.isVisible, self.alphaValue > 0.01,
+                      self.frame.contains(NSEvent.mouseLocation) else { return }
+                NSCursor.arrow.set()
+            }
+        }
     }
     
     private func handleFullscreenStateChange(_ hasFullscreen: Bool) {
@@ -318,6 +348,8 @@ class DockWindow: NSPanel {
             if let observer = windowObserver {
                 NotificationCenter.default.removeObserver(observer)
             }
+            if let monitor = cursorClickMonitor { NSEvent.removeMonitor(monitor) }
+            if let observer = cursorActivationObserver { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
             cleanup()
         }
         // Unregister the dock window from the visibility manager

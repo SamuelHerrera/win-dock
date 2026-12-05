@@ -268,7 +268,7 @@ enum SessionReply {
     }
 
     /// What to show in the panel after sending.
-    static func send(_ text: String, to session: AgentSession) async -> String {
+    static func send(_ text: String, to session: AgentSession, option: Bool = false) async -> String {
         switch route(session) {
         case .headless:
             AgentTaskRunner.run(prompt: text, in: URL(fileURLWithPath: session.cwd), resume: session.sessionID)
@@ -279,35 +279,59 @@ enum SessionReply {
             ClaudeCLI.open(session)
             return "Copied: paste it in \(session.hostName)"
         case .claudeApp:
-            ClaudeCLI.open(session)
-            // Wait for Claude to come to the front, then give it a moment to switch to the session.
-            var front = false
-            for _ in 0..<40 {
-                if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == claudeBundleID { front = true; break }
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            guard front else {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
-                return "Claude didn't open; your reply is on the clipboard"
-            }
-            try? await Task.sleep(for: .milliseconds(1200))
-            guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == claudeBundleID else {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(text, forType: .string)
-                return "Claude lost focus; your reply is on the clipboard"
-            }
-            let saved = NSPasteboard.general.string(forType: .string)
+            return await sendInClaude(text, to: session, option: option)
+        }
+    }
+
+    /// Answers in the Claude app through its accessibility tree, the way a person would: open the session, wait
+    /// until its pane really shows that session (its heading is the session's title), then press the answer
+    /// button with these words, or put the text in the Prompt box and send it. Nothing is typed into Claude
+    /// before the right session is on screen; if it never shows up, the text goes to the clipboard instead.
+    private static func sendInClaude(_ text: String, to session: AgentSession, option: Bool) async -> String {
+        func onClipboard(_ note: String) -> String {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(text, forType: .string)
-            postKey(9, command: true)          // ⌘V
-            try? await Task.sleep(for: .milliseconds(250))
-            postKey(36, command: false)        // Return
-            try? await Task.sleep(for: .milliseconds(400))
-            NSPasteboard.general.clearContents()
-            if let saved { NSPasteboard.general.setString(saved, forType: .string) }
-            return "Sent in Claude"
+            return note
         }
+        guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: claudeBundleID).first?.processIdentifier
+        else { ClaudeCLI.open(session); return onClipboard("Claude isn't running; your reply is on the clipboard") }
+        ClaudeCLI.open(session)
+        let title = session.title
+        var shown = false
+        for _ in 0..<40 {
+            try? await Task.sleep(for: .milliseconds(150))
+            if await Task.detached(operation: { ClaudeAppUI.showing(title: title, pid: pid) }).value { shown = true; break }
+        }
+        guard shown else { return onClipboard("Claude didn't show the session; your reply is on the clipboard") }
+
+        // An answer button: press it, exactly like clicking it in the app.
+        if option, await Task.detached(operation: { ClaudeAppUI.press(button: text, pid: pid) }).value {
+            return "Answered in Claude"
+        }
+        // Text: focus the Prompt box, paste, send.
+        guard await Task.detached(operation: { ClaudeAppUI.focusPrompt(pid: pid) }).value else {
+            return onClipboard("Couldn't reach Claude's prompt; your reply is on the clipboard")
+        }
+        for _ in 0..<20 where NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            return onClipboard("Claude isn't in front; your reply is on the clipboard")
+        }
+        let saved = NSPasteboard.general.string(forType: .string)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        postKey(9, command: true)          // ⌘V
+        try? await Task.sleep(for: .milliseconds(300))
+        postKey(36, command: false)        // Return
+        try? await Task.sleep(for: .milliseconds(500))
+        NSPasteboard.general.clearContents()
+        if let saved { NSPasteboard.general.setString(saved, forType: .string) }
+        let left = await Task.detached(operation: { ClaudeAppUI.promptText(pid: pid) }).value
+        if let left, !left.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "It's in Claude's prompt: press Return there to send"
+        }
+        return "Sent in Claude"
     }
 
     private static func postKey(_ code: CGKeyCode, command: Bool) {
@@ -329,6 +353,7 @@ struct SessionPanelView: View {
     let sessionID: String
     let onClose: () -> Void
     @ObservedObject private var service = AgentStatusService.shared
+    @ObservedObject private var backgroundTasks = BackgroundTaskTracker.shared
     @StateObject private var transcript = SessionTranscriptModel()
     @State private var draft = ""
     @State private var sending = false
@@ -347,6 +372,7 @@ struct SessionPanelView: View {
                 Spacer()
                 Text("This session has ended.").foregroundStyle(.secondary)
                 Button("Close", action: onClose).padding(.top, 6)
+                    .help("Close this panel")
                 Spacer()
             }
         }
@@ -368,17 +394,20 @@ struct SessionPanelView: View {
                     .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
             }
             Spacer(minLength: 4)
-            Button(ClaudeCLI.openLabel(session)) { ClaudeCLI.open(session) }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(red: 0.85, green: 0.47, blue: 0.34))
-                .controlSize(.small)
-            panelButton("folder", "Open folder") { service.openFolder(session) }
-                .disabled(session.cwd.isEmpty)
-            panelButton("eye.slash", "Hide from the taskbar until it does something new (doesn't archive or stop it)") {
-                onClose()
-                service.dismiss(session)
+            // One quiet group of icon buttons, so the title keeps the room.
+            HStack(spacing: 0) {
+                panelButton("arrow.up.forward.app", ClaudeCLI.openLabel(session)) { ClaudeCLI.open(session) }
+                panelButton("folder", "Open folder") { service.openFolder(session) }
+                    .disabled(session.cwd.isEmpty)
+                panelButton("eye.slash", "Hide from the taskbar until it does something new (doesn't archive or stop it)") {
+                    onClose()
+                    service.dismiss(session)
+                }
+                Rectangle().fill(Color.primary.opacity(0.12)).frame(width: 1, height: 14).padding(.horizontal, 2)
+                panelButton("xmark", "Close panel", action: onClose)
             }
-            panelButton("xmark", "Close panel", action: onClose)
+            .padding(2)
+            .background(Capsule().fill(Color.primary.opacity(0.06)))
         }
         .padding(.horizontal, 12)
         .padding(.top, 9)
@@ -387,14 +416,22 @@ struct SessionPanelView: View {
 
     private func status(_ session: AgentSession) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
-                Text(agentStateLabel(session.state))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(session.state == .needsYou ? Color.orange : Color.secondary)
-                Text("· \(session.hostName) · \(agentElapsed(session.firstActivity, now: service.now))")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+            let tasks = backgroundTasks.tasks(for: session)
+            if !tasks.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(tasks) { task in
+                        HStack(spacing: 6) {
+                            Image(systemName: "gearshape.fill").font(.system(size: 9)).foregroundStyle(.secondary)
+                            Text(task.title).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            Text(agentElapsed(task.startedAt, now: service.now)).foregroundStyle(.secondary)
+                        }
+                        .font(.system(size: 11))
+                        .help("\(task.kind) running in the background since \(task.startedAt.formatted(date: .omitted, time: .shortened))")
+                    }
+                }
+                .padding(.horizontal, 8).padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.05)))
             }
             if session.state == .needsYou, !session.detail.isEmpty, waitingItemID(session) == nil {
                 Text(MessageBubble.markdown(session.detail))
@@ -449,7 +486,26 @@ struct SessionPanelView: View {
 
     private func reply(_ session: AgentSession) -> some View {
         let route = SessionReply.route(session)
-        return VStack(alignment: .leading, spacing: 3) {
+        return VStack(alignment: .leading, spacing: 6) {
+            // The Claude app's answer buttons for its last message: a click sends that answer.
+            if !session.answerActions.isEmpty, session.state != .working, !sending {
+                HStack(spacing: 6) {
+                    ForEach(Array(session.answerActions.prefix(4).enumerated()), id: \.offset) { index, label in
+                        Button { send(session, text: label) } label: {
+                            Text(label)
+                                .font(.system(size: 12, weight: .medium))
+                                .lineLimit(1)
+                                .padding(.horizontal, 11).padding(.vertical, 5)
+                                .foregroundStyle(index == 0 ? Color.black : Color.primary)
+                                .background(RoundedRectangle(cornerRadius: 7)
+                                    .fill(index == 0 ? Color.white.opacity(0.92) : Color.primary.opacity(0.1)))
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Answer \"\(label)\"")
+                    }
+                }
+            }
             HStack(alignment: .center, spacing: 8) {
                 TextField("", text: $draft, prompt: Text(placeholder(route, session)), axis: .vertical)
                     .textFieldStyle(.plain)
@@ -501,14 +557,14 @@ struct SessionPanelView: View {
         }
     }
 
-    private func send(_ session: AgentSession) {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func send(_ session: AgentSession, text answer: String? = nil) {
+        let text = (answer ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !sending else { return }
         sending = true
         sendNote = nil
         Task { @MainActor in
-            let note = await SessionReply.send(text, to: session)
-            draft = ""
+            let note = await SessionReply.send(text, to: session, option: answer != nil)
+            if answer == nil { draft = "" }
             sending = false
             withAnimation { sendNote = note }
             try? await Task.sleep(for: .seconds(4))
@@ -519,12 +575,12 @@ struct SessionPanelView: View {
     private func panelButton(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 11, weight: .semibold))
-                .frame(width: 24, height: 24)
+                .font(.system(size: 11, weight: .medium))
+                .frame(width: 26, height: 24)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.06)))
+        .foregroundStyle(.secondary)
         .help(label)
         .accessibilityLabel(label)
     }
@@ -583,6 +639,7 @@ struct TranscriptRow: View {
                 }
             if isLong {
                 Button(expanded ? "Show less" : "Show more") { expanded.toggle() }
+                    .help(expanded ? "Collapse this message" : "Show the whole message")
                     .buttonStyle(.plain)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(Color.accentColor)
@@ -601,5 +658,69 @@ private struct WaitingLabelStyle: LabelStyle {
             configuration.title.font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Color.orange)
         }
         .padding(.leading, 4)
+    }
+}
+
+/// The bits of the Claude app's accessibility tree WinDock needs to answer in a session. Read off the main thread.
+enum ClaudeAppUI {
+    private static func value(_ element: AXUIElement, _ name: String) -> AnyObject? {
+        var result: AnyObject?
+        AXUIElementCopyAttributeValue(element, name as CFString, &result)
+        return result
+    }
+
+    private static func label(_ element: AXUIElement) -> String {
+        (value(element, kAXTitleAttribute) as? String) ?? (value(element, kAXDescriptionAttribute) as? String) ?? ""
+    }
+
+    /// The first element under root (depth first) that matches.
+    private static func find(_ root: AXUIElement, limit: Int = 6000, _ match: (AXUIElement, String, String) -> Bool) -> AXUIElement? {
+        var stack = [root], seen = 0
+        while let element = stack.popLast(), seen < limit {
+            seen += 1
+            let role = value(element, kAXRoleAttribute) as? String ?? ""
+            if match(element, role, label(element)) { return element }
+            if let children = value(element, kAXChildrenAttribute) as? [AXUIElement] { stack.append(contentsOf: children.reversed()) }
+        }
+        return nil
+    }
+
+    /// The session pane (Claude's "Primary pane").
+    private static func pane(_ pid: pid_t) -> AXUIElement? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let focused = value(app, kAXFocusedWindowAttribute).map { $0 as! AXUIElement }
+        guard let window = focused ?? (value(app, kAXWindowsAttribute) as? [AXUIElement])?.first else { return nil }
+        return find(window) { _, role, label in role == "AXGroup" && label == "Primary pane" }
+    }
+
+    /// Whether the pane shows this session: its first heading is the session's title.
+    static func showing(title: String, pid: pid_t) -> Bool {
+        guard let pane = pane(pid) else { return false }
+        let wanted = title.trimmingCharacters(in: .whitespaces)
+        guard let heading = find(pane, limit: 400, { _, role, _ in role == "AXHeading" }) else { return false }
+        let shown = label(heading).trimmingCharacters(in: .whitespaces)
+        return wanted.isEmpty ? shown != "New session" : shown == wanted
+    }
+
+    /// Presses the button whose words are exactly these (an answer option under Claude's last message).
+    static func press(button text: String, pid: pid_t) -> Bool {
+        guard let pane = pane(pid),
+              let button = find(pane, { _, role, label in role == "AXButton" && label == text }) else { return false }
+        return AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
+    }
+
+    private static func prompt(_ pid: pid_t) -> AXUIElement? {
+        guard let pane = pane(pid) else { return nil }
+        return find(pane) { _, role, label in role == "AXTextArea" && label == "Prompt" }
+    }
+
+    static func focusPrompt(pid: pid_t) -> Bool {
+        guard let prompt = prompt(pid) else { return false }
+        return AXUIElementSetAttributeValue(prompt, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+    }
+
+    static func promptText(pid: pid_t) -> String? {
+        prompt(pid).flatMap { value($0, kAXValueAttribute) as? String }
     }
 }

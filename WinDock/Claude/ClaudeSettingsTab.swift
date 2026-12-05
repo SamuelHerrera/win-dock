@@ -8,6 +8,7 @@ struct ClaudeSettingsTab: View {
     @State private var hookStatus = AgentHookInstaller.status()
     @State private var hookMessage: String?
     @AppStorage(AgentChip.clickSettingKey) private var chipClick = "app"
+    @AppStorage(ChatSession.showStepsKey) private var showSteps = false
 
     private var mode: ClaudeSectionMode { ClaudeSectionMode(rawValue: modeRaw) ?? .off }
 
@@ -30,6 +31,12 @@ struct ClaudeSettingsTab: View {
                         Text("Show its panel (⌘-click opens it in its app)").tag("panel")
                     }
                     Text("Hide (in a chip's menu or panel) only takes the chip off the taskbar until the session does something new. It doesn't archive, stop or delete anything, so it asks no confirmation.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if [.hub, .ask, .panels, .command].contains(mode) {
+                    Toggle("Show Claude's in-between notes (\"Checking…\") in Ask answers", isOn: $showSteps)
+                    Text("Off: while Claude works you see only what it's running; the answer is just its final reply.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -58,7 +65,9 @@ struct ClaudeSettingsTab: View {
                     .foregroundStyle(.secondary)
                 HStack {
                     Button(hookStatus.claude ? "Reinstall hooks" : "Install hooks") { run(AgentHookInstaller.install) }
+                        .help("Add WinDock's hook to Claude Code and Codex settings (backups are kept)")
                     Button("Remove hooks") { run(AgentHookInstaller.uninstall) }
+                        .help("Take WinDock's hook out of Claude Code and Codex settings")
                         .disabled(!hookStatus.claude && !hookStatus.codex && !hookStatus.script)
                     Spacer()
                     if let hookMessage { Text(hookMessage).font(.caption).foregroundStyle(.secondary) }
@@ -69,6 +78,7 @@ struct ClaudeSettingsTab: View {
                 LabeledContent("claude command", value: ClaudeCLI.binaryPath ?? "Not found")
                 LabeledContent("Chats folder") {
                     Button("Show in Finder") { NSWorkspace.shared.open(ClaudeCLI.chatsDir) }
+                    .help("Open the folder where Ask chats run")
                 }
                 Text("Chats (A, D and the command bar's answers) run `claude -p` with your Claude Code login and no tools. Command-bar tasks run in the chosen project with your usual Claude Code settings. Shortcuts: ⌥Space opens the Ask panel (A), ⌘⇧Space the command bar (E).")
                     .font(.caption)

@@ -133,10 +133,23 @@ struct ChatTranscript: View {
                             .padding(.top, 4)
                     }
                     ForEach(chat.messages) { message in
-                        MessageBubble(message: message, isStreaming: chat.isStreaming && message.id == chat.messages.last?.id)
+                        let isLast = message.id == chat.messages.last?.id
+                        let streaming = chat.isStreaming && isLast
+                        // While a tool runs with nothing written yet, the activity line below is the only loader.
+                        if !(streaming && message.role == .assistant && chat.activity != nil
+                             && ChatSession.withoutToolMarkup(message.text).isEmpty) {
+                            MessageBubble(message: message, isStreaming: streaming,
+                                          answer: !chat.isStreaming && isLast ? chat.lastAssistantText : nil,
+                                          chat: chat)
+                        }
                     }
-                    if !chat.isStreaming, let answer = chat.lastAssistantText {
-                        ChatActions(chat: chat, answer: answer)
+                    if chat.isStreaming, let activity = chat.activity {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.mini)
+                            Text(activity).lineLimit(1).truncationMode(.middle)
+                        }
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                     }
                     Color.clear.frame(height: 1).id("bottom")
                 }
@@ -153,26 +166,40 @@ struct ChatTranscript: View {
 struct MessageBubble: View {
     let message: ChatMessage
     var isStreaming = false
+    /// The last answer: its copy / paste / continue buttons float on the bubble's corner.
+    var answer: String? = nil
+    var chat: ChatSession? = nil
+
+    private var shown: String {
+        message.role == .assistant ? ChatSession.withoutToolMarkup(message.text) : message.text
+    }
 
     var body: some View {
         HStack {
             if message.role == .user { Spacer(minLength: 40) }
             Group {
-                if message.role == .assistant && message.text.isEmpty && isStreaming {
+                if message.role == .assistant && shown.isEmpty && isStreaming {
                     ProgressView().controlSize(.small)
                 } else if message.role == .error {
                     Text(message.text).textSelection(.enabled)
-                } else {
-                    MarkdownView(text: message.text, fontSize: 13)
+                } else if !shown.isEmpty {
+                    MarkdownView(text: shown, fontSize: 13)
                 }
             }
             .font(.system(size: 13))
             .foregroundStyle(message.role == .error ? Color.red : Color.primary)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
+            .padding(.bottom, answer == nil ? 0 : 8)
             .background(RoundedRectangle(cornerRadius: 10).fill(background))
+            .overlay(alignment: .bottomTrailing) {
+                if let answer, let chat {
+                    ChatActions(chat: chat, answer: answer).offset(x: -6, y: 14)
+                }
+            }
             if message.role != .user { Spacer(minLength: 24) }
         }
+        .padding(.bottom, answer == nil ? 0 : 14)
     }
 
     private var background: Color {
@@ -194,32 +221,37 @@ struct ChatActions: View {
     let answer: String
     @State private var copied = false
 
+    /// Small icon buttons in a floating pill: copy, paste into the app the user was in, continue in Claude Code.
     var body: some View {
-        HStack(spacing: 6) {
-            actionButton(copied ? "Copied" : "Copy") {
+        HStack(spacing: 1) {
+            iconButton(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : "Copy") {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(answer, forType: .string)
                 copied = true
             }
             if let context = chat.context {
-                actionButton("Paste into \(context.appName)") { context.paste(answer) }
+                iconButton("text.insert", "Paste into \(context.appName)") { context.paste(answer) }
             }
             if chat.claudeSessionID != nil {
-                actionButton("Continue in Claude Code") { chat.continueInClaudeCode() }
+                iconButton("arrow.up.forward.app", "Continue in Claude Code") { chat.continueInClaudeCode() }
             }
         }
+        .padding(2)
+        .background(Capsule().fill(.regularMaterial))
+        .overlay(Capsule().stroke(Color.primary.opacity(0.12)))
+        .shadow(color: .black.opacity(0.25), radius: 4, y: 1)
     }
 
-    private func actionButton(_ title: String, action: @escaping () -> Void) -> some View {
+    private func iconButton(_ symbol: String, _ label: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(.system(size: 11))
-                .lineLimit(1)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.2)))
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .medium))
+                .frame(width: 24, height: 22)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
+        .help(label)
+        .accessibilityLabel(label)
     }
 }

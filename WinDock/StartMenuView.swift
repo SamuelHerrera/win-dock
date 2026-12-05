@@ -84,6 +84,7 @@ struct StartMenuView: View {
                     Image(systemName: "xmark.circle.fill").foregroundColor(.secondary)
                 }
                 .buttonStyle(.plain)
+                .help("Clear search")
             }
         }
         .padding(.horizontal, 12)
@@ -538,6 +539,7 @@ struct StartMenuButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(title)
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.15)) {
                 isHovered = hovering

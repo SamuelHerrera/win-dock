@@ -64,6 +64,10 @@ struct DesktopSessionRecord: Equatable {
     let cliSessionID: String     // Claude Code's session id (the hooks' session_id, the transcript's name)
     let cwd: String
     let title: String
+    /// postTurnSummary.status_detail: what the app's sidebar shows under the title.
+    let summary: String
+    /// The answer buttons the app shows under Claude's last message (answerBox.actions labels).
+    let answerActions: [String]
     let createdAt: Date
     let lastActivityAt: Date
     let transcriptPath: String
@@ -79,18 +83,21 @@ final class DesktopSessionWatcher: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "windock.desktop-sessions")
     private var sources: [DispatchSourceFileSystemObject] = []
-    private var known: [String: (modified: Date, record: DesktopSessionRecord?)] = [:]
+    private var known: [String: (modified: Date, record: DesktopSessionRecord?, run: ScheduledRunRecord?,
+                                 archivedCLI: String?)] = [:]
     private var pending: DispatchWorkItem?
-    private let onChange: ([DesktopSessionRecord]) -> Void
+    private var watched: Set<String> = []
+    /// Sidebar sessions, scheduled tasks with their runs, and the Claude Code ids of archived app sessions
+    /// (their hook events must not bring them back as terminal chips).
+    private let onChange: ([DesktopSessionRecord], [ScheduledTaskRecord], Set<String>) -> Void
 
-    init(onChange: @escaping ([DesktopSessionRecord]) -> Void) {
+    init(onChange: @escaping ([DesktopSessionRecord], [ScheduledTaskRecord], Set<String>) -> Void) {
         self.onChange = onChange
     }
 
     func start() {
         queue.async {
-            self.scan()
-            self.watchFolders()
+            self.scan()   // also starts watching the folders
         }
     }
 
@@ -118,10 +125,23 @@ final class DesktopSessionWatcher: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + 1.0, execute: work)
     }
 
-    /// Session files sit two levels down: <account>/<organization>/local_<id>.json.
+    /// The account signed in to the Claude app. Sessions of other accounts on this Mac can't be opened from it
+    /// (a deep link to one starts a new session), so they get no chips.
+    static func signedInAccount() -> String? {
+        let url = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Claude/config.json")
+        guard let data = try? Data(contentsOf: url),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        return object["lastKnownAccountUuid"] as? String
+    }
+
+    /// Session files sit two levels down: <account>/<organization>/local_<id>.json. Only the signed-in account's.
     private func sessionFolders() -> [URL] {
         let fm = FileManager.default
-        let accounts = (try? fm.contentsOfDirectory(at: Self.root, includingPropertiesForKeys: nil)) ?? []
+        var accounts = (try? fm.contentsOfDirectory(at: Self.root, includingPropertiesForKeys: nil)) ?? []
+        if let current = Self.signedInAccount(), accounts.contains(where: { $0.lastPathComponent == current }) {
+            accounts = accounts.filter { $0.lastPathComponent == current }
+        }
         return accounts.flatMap { account in
             ((try? fm.contentsOfDirectory(at: account, includingPropertiesForKeys: [.isDirectoryKey])) ?? [])
                 .filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
@@ -131,37 +151,76 @@ final class DesktopSessionWatcher: @unchecked Sendable {
     private func scan() {
         let fm = FileManager.default
         var seen = Set<String>()
+        var tasks: [ScheduledTaskRecord] = []
         for folder in sessionFolders() {
+            tasks += ScheduledTaskRecord.load(folder.appendingPathComponent("scheduled-tasks.json"))
             let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
             for file in files where file.lastPathComponent.hasPrefix("local_") && file.pathExtension == "json" {
                 seen.insert(file.path)
                 let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
                     ?? .distantPast
                 if let cached = known[file.path], cached.modified == modified { continue }
-                known[file.path] = (modified, Self.read(file))
+                let read = Self.read(file)
+                known[file.path] = (modified, read.record, read.run, read.archivedCLI)
             }
         }
         for path in known.keys where !seen.contains(path) { known[path] = nil }
-        if sources.count != sessionFolders().count { watchFolders() }
+        let folders = Set(sessionFolders().map(\.path))
+        if folders != watched { watched = folders; watchFolders() }
         let environments = SessionEnvironment.load()
-        onChange(known.values.compactMap(\.record).map { record in
+        let runs = Dictionary(grouping: known.values.compactMap(\.run), by: \.taskID)
+        for index in tasks.indices {
+            tasks[index].runs = (runs[tasks[index].id] ?? []).sorted { $0.createdAt > $1.createdAt }
+        }
+        let records = known.values.compactMap(\.record).map { record in
             guard let env = record.environment, let current = environments[env.id] else { return record }
             return DesktopSessionRecord(localID: record.localID, cliSessionID: record.cliSessionID, cwd: record.cwd,
-                                        title: record.title, createdAt: record.createdAt,
+                                        title: record.title, summary: record.summary,
+                                        answerActions: record.answerActions, createdAt: record.createdAt,
                                         lastActivityAt: record.lastActivityAt, transcriptPath: record.transcriptPath,
                                         environment: current)
-        })
+        }
+        onChange(records, tasks.sorted { $0.sortDate > $1.sortDate }, Set(known.values.compactMap(\.archivedCLI)))
     }
 
-    /// nil for an archived session (or a file that isn't a session).
-    static func read(_ file: URL) -> DesktopSessionRecord? {
-        guard let data = try? Data(contentsOf: file) else { return nil }
-        if data.range(of: Data("\"isArchived\":true".utf8)) != nil { return nil }
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              object["isArchived"] as? Bool != true,
+    /// A sidebar session (not archived), or a scheduled task's run (archived or not: the app lists those under
+    /// Scheduled, not in the sidebar). Archived files are skipped without parsing unless they're a task's run.
+    static func read(_ file: URL) -> (record: DesktopSessionRecord?, run: ScheduledRunRecord?, archivedCLI: String?) {
+        guard let data = try? Data(contentsOf: file) else { return (nil, nil, nil) }
+        let archived = data.range(of: Data("\"isArchived\":true".utf8)) != nil
+        let scheduled = data.range(of: Data("\"scheduledTaskId\"".utf8)) != nil
+        if archived && !scheduled { return (nil, nil, cliSessionID(in: data)) }
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return (nil, nil, nil) }
+        if let taskID = object["scheduledTaskId"] as? String, !taskID.isEmpty {
+            guard let localID = object["sessionId"] as? String else { return (nil, nil, nil) }
+            func date(_ key: String) -> Date {
+                (object[key] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } ?? .distantPast
+            }
+            return (nil, ScheduledRunRecord(
+                taskID: taskID, localID: localID, cliSessionID: object["cliSessionId"] as? String ?? "",
+                title: object["title"] as? String ?? "",
+                summary: (object["postTurnSummary"] as? [String: Any])?["status_detail"] as? String ?? "",
+                outcome: (object["postTurnSummary"] as? [String: Any])?["status_category"] as? String,
+                needsAction: (object["postTurnSummary"] as? [String: Any])?["needs_action"] as? String ?? "",
+                createdAt: date("createdAt"), lastActivityAt: date("lastActivityAt"),
+                archived: object["isArchived"] as? Bool == true), nil)
+        }
+        return (record(object), nil, nil)
+    }
+
+    /// "cliSessionId":"<id>" found without parsing the file (archived sessions are most of them).
+    private static func cliSessionID(in data: Data) -> String? {
+        guard let key = data.range(of: Data("\"cliSessionId\":\"".utf8)),
+              let end = data[key.upperBound...].firstIndex(of: UInt8(ascii: "\"")) else { return nil }
+        return String(data: data[key.upperBound..<end], encoding: .utf8)
+    }
+
+    private static func record(_ object: [String: Any]) -> DesktopSessionRecord? {
+        guard object["isArchived"] as? Bool != true,
               let localID = object["sessionId"] as? String, localID.hasPrefix("local_"),
               let cli = object["cliSessionId"] as? String, !cli.isEmpty else { return nil }
         let cwd = (object["originCwd"] as? String) ?? (object["cwd"] as? String) ?? ""
+        let transcript = transcriptPath(cli: cli, cwds: [cwd, object["cwd"] as? String ?? ""])
         func date(_ key: String) -> Date {
             (object[key] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } ?? .distantPast
         }
@@ -170,14 +229,58 @@ final class DesktopSessionWatcher: @unchecked Sendable {
             cliSessionID: cli,
             cwd: cwd,
             title: object["title"] as? String ?? "",
+            summary: summary(object, transcript: transcript),
+            // Only buttons that reply with their words; app actions ({"action": "commit"}) stay in the app.
+            answerActions: answerActions(object, transcript: transcript),
             createdAt: date("createdAt"),
             lastActivityAt: date("lastActivityAt"),
-            transcriptPath: transcriptPath(cli: cli, cwds: [cwd, object["cwd"] as? String ?? ""]),
+            transcriptPath: transcript,
             // Filled in with the environment's name, icon and colour by the scan.
             environment: (object["envScopeId"] as? String).map {
                 SessionEnvironment(id: $0, name: "", icon: nil, color: nil, order: 0)
             }
         )
+    }
+
+    /// The sidebar's second line: the app's summary of the last turn; while a turn runs (no summary yet), the
+    /// last line of Claude's latest reply, as the sidebar shows it.
+    static func summary(_ object: [String: Any], transcript: String) -> String {
+        if let detail = (object["postTurnSummary"] as? [String: Any])?["status_detail"] as? String, !detail.isEmpty {
+            return detail
+        }
+        guard let reply = AgentEventReader.lastAssistantText(transcriptPath: transcript) else { return "" }
+        let lines = reply.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("```") }
+        let markup = CharacterSet(charactersIn: "*_`#>-• ")
+        return (lines.last ?? "").trimmingCharacters(in: markup).replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
+    }
+
+    /// The labels of the app's answer buttons under Claude's last message. Only buttons that reply with their words
+    /// ({"action": "commit"} ones stay in the app), and only while the box is current: the app can keep an old box
+    /// after the user has already written again, so a box with a later prompt in the transcript is ignored.
+    static func answerActions(_ object: [String: Any], transcript: String) -> [String] {
+        guard let box = object["answerBox"] as? [String: Any], let after = box["afterUuid"] as? String, !after.isEmpty
+        else { return [] }
+        let labels = (box["actions"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }.filter { !$0.isEmpty }
+        guard !labels.isEmpty, !transcript.isEmpty, let handle = FileHandle(forReadingAtPath: transcript) else { return [] }
+        defer { try? handle.close() }
+        let size = (try? handle.seekToEnd()) ?? 0
+        try? handle.seek(toOffset: size > 1_048_576 ? size - 1_048_576 : 0)
+        let data = handle.readDataToEndOfFile()
+        let marker = Data(after.utf8)
+        guard let found = data.range(of: marker, options: .backwards) else { return [] }
+        for line in data[found.upperBound...].split(separator: 0x0A) where line.range(of: Data("\"type\":\"user\"".utf8)) != nil {
+            guard let entry = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  entry["type"] as? String == "user", entry["isMeta"] as? Bool != true,
+                  let message = entry["message"] as? [String: Any] else { continue }
+            if message["content"] is String { return [] }
+            let blocks = message["content"] as? [[String: Any]] ?? []
+            if blocks.contains(where: { $0["type"] as? String == "text" }),
+               !blocks.contains(where: { $0["type"] as? String == "tool_result" }) { return [] }
+        }
+        return labels
     }
 
     /// Claude Code keeps a session's transcript in ~/.claude/projects/<folder with / and . as ->/<id>.jsonl.

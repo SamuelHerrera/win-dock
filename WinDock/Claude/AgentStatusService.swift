@@ -25,6 +25,10 @@ struct AgentSession: Identifiable, Equatable {
     var title: String = ""
     /// What the user last asked it.
     var lastPrompt: String = ""
+    /// The Claude app's one-line summary of where the session stands (the sidebar's second line).
+    var summary: String = ""
+    /// The Claude app's answer buttons for its last message ("Yes, push it", "Not yet").
+    var answerActions: [String] = []
     var transcriptPath: String = ""
     /// Set for a Claude desktop app session: it stays on the taskbar until it's archived in the app.
     var desktopLocalID: String?
@@ -262,6 +266,10 @@ final class AgentStatusService: ObservableObject {
     /// Claude app sessions by local id and by Claude Code session id, to route hook events to their chip.
     private var desktopKeyByLocal: [String: String] = [:]
     private var desktopKeyByCLI: [String: String] = [:]
+    /// Claude Code session ids of scheduled tasks' runs: those show under the Scheduled button, not as chips.
+    @Published var scheduledRunCLIs: Set<String> = []
+    /// Claude Code ids of archived Claude app sessions: archived means gone from the taskbar too.
+    @Published var archivedCLIs: Set<String> = []
     private var tickTask: Task<Void, Never>?
 
     private init() {
@@ -280,8 +288,13 @@ final class AgentStatusService: ObservableObject {
             Task { @MainActor in AgentStatusService.shared.apply(events) }
         }
         reader?.start()
-        desktopWatcher = DesktopSessionWatcher { records in
-            Task { @MainActor in AgentStatusService.shared.applyDesktop(records) }
+        desktopWatcher = DesktopSessionWatcher { records, scheduled, archived in
+            Task { @MainActor in
+                AgentStatusService.shared.applyDesktop(records)
+                AgentStatusService.shared.scheduledRunCLIs = Set(scheduled.flatMap { $0.runs.map(\.cliSessionID) })
+                AgentStatusService.shared.archivedCLIs = archived
+                ScheduledTasksStore.shared.tasks = scheduled
+            }
         }
         desktopWatcher?.start()
         AppLogger.shared.info("AgentStatusService watching \(url.path) and the Claude app's sessions")
@@ -299,7 +312,8 @@ final class AgentStatusService: ObservableObject {
     /// and terminal / Codex / WinDock-task sessions while their process runs, plus a while after it ends.
     var chips: [AgentSession] {
         sessions.values.filter { s in
-            guard isVisible(s) else { return false }
+            guard isVisible(s), !scheduledRunCLIs.contains(s.sessionID), !archivedCLIs.contains(s.sessionID)
+            else { return false }
             if s.desktopLocalID != nil || pinnedIDs.contains(s.id) { return true }
             guard s.ended else { return true }
             return now.timeIntervalSince(s.endedAt ?? s.stateSince) < Self.doneChipLifetime
@@ -319,6 +333,12 @@ final class AgentStatusService: ObservableObject {
     }
 
     var needsYouCount: Int { list(.needsYou).count }
+
+    /// What the hooks last said about a scheduled task's run (nil when they never saw it).
+    func scheduledRunState(cli: String) -> AgentState? {
+        guard !cli.isEmpty, let s = sessions["claude:\(cli)"], !s.ended else { return nil }
+        return s.state
+    }
     var isMuted: Bool { (mutedUntil ?? .distantPast) > now }
 
     // MARK: Actions
@@ -494,6 +514,7 @@ final class AgentStatusService: ObservableObject {
             s = AgentSession(id: key, agent: .claude, sessionID: record.cliSessionID, cwd: record.cwd,
                              hostBundleID: SessionReply.claudeBundleID, hostSessionID: record.localID, pid: s.pid,
                              state: s.state, detail: s.detail, title: record.title, lastPrompt: s.lastPrompt,
+                             summary: record.summary, answerActions: record.answerActions,
                              transcriptPath: record.transcriptPath.isEmpty ? s.transcriptPath : record.transcriptPath,
                              desktopLocalID: record.localID,
                              environment: record.environment.flatMap { $0.name.isEmpty ? nil : $0 },
