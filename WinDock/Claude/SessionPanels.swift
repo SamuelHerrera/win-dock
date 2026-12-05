@@ -283,6 +283,28 @@ enum SessionReply {
         }
     }
 
+    /// Presses Allow or Deny on the permission prompt the session shows in the Claude app.
+    static func answerPermission(allow: Bool, in session: AgentSession) async -> String {
+        guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: claudeBundleID).first?.processIdentifier
+        else { return "Claude isn't running" }
+        ClaudeCLI.open(session)
+        let title = session.title
+        for _ in 0..<40 {
+            try? await Task.sleep(for: .milliseconds(150))
+            if await Task.detached(operation: { ClaudeAppUI.showing(title: title, pid: pid) }).value {
+                // The prompt can draw a moment after the session does.
+                for _ in 0..<10 {
+                    if await Task.detached(operation: { ClaudeAppUI.pressPermission(allow: allow, pid: pid) }).value {
+                        return allow ? "Allowed in Claude" : "Denied in Claude"
+                    }
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+                return "Couldn't find the prompt: answer it in Claude"
+            }
+        }
+        return "Claude didn't show the session: answer it there"
+    }
+
     /// Answers in the Claude app through its accessibility tree, the way a person would: open the session, wait
     /// until its pane really shows that session (its heading is the session's title), then press the answer
     /// button with these words, or put the text in the Prompt box and send it. Nothing is typed into Claude
@@ -433,7 +455,9 @@ struct SessionPanelView: View {
                 .padding(.horizontal, 8).padding(.vertical, 6)
                 .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(0.05)))
             }
-            if session.state == .needsYou, !session.detail.isEmpty, waitingItemID(session) == nil {
+            if session.state == .needsYou, let ask = session.permission {
+                permissionCard(ask, session)
+            } else if session.state == .needsYou, !session.detail.isEmpty, waitingItemID(session) == nil {
                 Text(MessageBubble.markdown(session.detail))
                     .font(.system(size: 12))
                     .lineLimit(4)
@@ -445,6 +469,68 @@ struct SessionPanelView: View {
         .padding(.horizontal, 12)
         .padding(.bottom, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// The app's permission prompt, with its buttons: a click presses the same button in the Claude app.
+    private func permissionCard(_ ask: PermissionAsk, _ session: AgentSession) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(ask.title).font(.system(size: 12.5, weight: .semibold))
+                if !ask.about.isEmpty {
+                    Text(ask.about)
+                        .font(.system(size: 11.5, design: ask.tool == "Bash" ? .monospaced : .default))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(4)
+                        .textSelection(.enabled)
+                }
+            }
+            if SessionReply.route(session) == .claudeApp {
+                HStack(spacing: 6) {
+                    if sending {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        promptButton("Deny", primary: false, help: "Deny in the Claude app") {
+                            answerPermission(session, allow: false)
+                        }
+                        Spacer(minLength: 0)
+                        promptButton(ask.allowLabel, primary: true, help: "\(ask.allowLabel) in the Claude app") {
+                            answerPermission(session, allow: true)
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 9).fill(Color.primary.opacity(0.06)))
+        .overlay(RoundedRectangle(cornerRadius: 9).stroke(Color.orange.opacity(0.45)))
+    }
+
+    private func promptButton(_ label: String, primary: Bool, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 12, weight: .medium))
+                .lineLimit(1)
+                .padding(.horizontal, 11).padding(.vertical, 5)
+                .foregroundStyle(primary ? Color.black : Color.primary)
+                .background(RoundedRectangle(cornerRadius: 7)
+                    .fill(primary ? Color.white.opacity(0.92) : Color.primary.opacity(0.1)))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    private func answerPermission(_ session: AgentSession, allow: Bool) {
+        guard !sending else { return }
+        sending = true
+        Task {
+            let note = await SessionReply.answerPermission(allow: allow, in: session)
+            sending = false
+            sendNote = note
+            try? await Task.sleep(for: .seconds(4))
+            if sendNote == note { sendNote = nil }
+        }
     }
 
     private func messages(_ session: AgentSession) -> some View {
@@ -491,18 +577,7 @@ struct SessionPanelView: View {
             if !session.answerActions.isEmpty, session.state != .working, !sending {
                 HStack(spacing: 6) {
                     ForEach(Array(session.answerActions.prefix(4).enumerated()), id: \.offset) { index, label in
-                        Button { send(session, text: label) } label: {
-                            Text(label)
-                                .font(.system(size: 12, weight: .medium))
-                                .lineLimit(1)
-                                .padding(.horizontal, 11).padding(.vertical, 5)
-                                .foregroundStyle(index == 0 ? Color.black : Color.primary)
-                                .background(RoundedRectangle(cornerRadius: 7)
-                                    .fill(index == 0 ? Color.white.opacity(0.92) : Color.primary.opacity(0.1)))
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .help("Answer \"\(label)\"")
+                        promptButton(label, primary: index == 0, help: "Answer \"\(label)\"") { send(session, text: label) }
                     }
                 }
             }
@@ -707,6 +782,21 @@ enum ClaudeAppUI {
     static func press(button text: String, pid: pid_t) -> Bool {
         guard let pane = pane(pid),
               let button = find(pane, { _, role, label in role == "AXButton" && label == text }) else { return false }
+        return AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
+    }
+
+    /// Presses the permission prompt's Allow (for this session / once) or Deny button.
+    static func pressPermission(allow: Bool, pid: pid_t) -> Bool {
+        guard let pane = pane(pid) else { return false }
+        let wanted = allow ? ["Allow for this session", "Allow once", "Allow"] : ["Deny"]
+        var buttons: [(AXUIElement, String)] = []
+        _ = find(pane) { element, role, label in
+            if role == "AXButton", label.hasPrefix(allow ? "Allow" : "Deny") { buttons.append((element, label)) }
+            return false
+        }
+        let pick = wanted.lazy.compactMap { name in buttons.first { $0.1 == name || $0.1.hasPrefix(name + " ") } }.first
+            ?? buttons.first
+        guard let button = pick?.0 else { return false }
         return AXUIElementPerformAction(button, kAXPressAction as CFString) == .success
     }
 

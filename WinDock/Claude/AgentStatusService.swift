@@ -29,6 +29,8 @@ struct AgentSession: Identifiable, Equatable {
     var summary: String = ""
     /// The Claude app's answer buttons for its last message ("Yes, push it", "Not yet").
     var answerActions: [String] = []
+    /// The permission prompt the session is stopped at, if any.
+    var permission: PermissionAsk?
     var transcriptPath: String = ""
     /// Set for a Claude desktop app session: it stays on the taskbar until it's archived in the app.
     var desktopLocalID: String?
@@ -81,6 +83,10 @@ struct AgentEvent: Decodable {
     var ntype: String?
     var message: String?
     var tool: String?
+    /// For a permission prompt: what the tool call is for (its reason, description, command, URL or file).
+    var about: String?
+    /// For a computer-use access prompt: the apps it asks for.
+    var apps: String?
     var question: String?
     var last: String?
     var asks: Bool?
@@ -283,6 +289,7 @@ final class AgentStatusService: ObservableObject {
 
     func start() {
         guard reader == nil else { return }
+        AgentHookInstaller.refreshScriptIfInstalled()
         let url = ClaudeCLI.agentsDir.appendingPathComponent("events.jsonl")
         reader = AgentEventReader(url: url) { events in
             Task { @MainActor in AgentStatusService.shared.apply(events) }
@@ -451,6 +458,7 @@ final class AgentStatusService: ObservableObject {
             if s.desktopLocalID == nil, let title = event.title, !title.isEmpty { s.title = title }
             s.updatedAt = max(s.updatedAt, date)
 
+            if kind != "PermissionRequest", kind != "Notification" { s.permission = nil }
             func set(_ state: AgentState, _ detail: String?) {
                 if !s.hasActivity {
                     s.hasActivity = true
@@ -472,7 +480,9 @@ final class AgentStatusService: ObservableObject {
                 let question = event.question ?? ""
                 set(.needsYou, event.tool == "ExitPlanMode" ? "Plan ready for your review" : question)
             case "PermissionRequest":
-                set(.needsYou, "Wants to use \(event.tool ?? "a tool")")
+                let ask = PermissionAsk(tool: event.tool ?? "", about: event.about ?? "", apps: event.apps ?? "")
+                s.permission = ask
+                set(.needsYou, ask.title)
             case "Notification":
                 let type = event.ntype ?? ""
                 if type == "permission_prompt" || type == "elicitation_dialog" {
@@ -583,4 +593,30 @@ final class AgentStatusService: ObservableObject {
             self.scheduleTick()
         }
     }
+}
+
+/// A permission prompt a session stopped at, as its hook described it.
+struct PermissionAsk: Equatable {
+    let tool: String
+    let about: String
+    let apps: String
+
+    var isComputerAccess: Bool { tool.hasSuffix("request_access") }
+
+    /// What the app's prompt says, as close as WinDock can tell.
+    var title: String {
+        if isComputerAccess { return "Claude wants to use \(apps.isEmpty ? "apps" : apps) on your computer" }
+        switch tool {
+        case "Bash": return "Claude wants to run a command"
+        case "Edit", "Write", "MultiEdit", "NotebookEdit": return "Claude wants to change a file"
+        case "WebFetch": return "Claude wants to open a web page"
+        case "": return "Claude wants to use a tool"
+        default:
+            let name = tool.hasPrefix("mcp__") ? tool.split(separator: "__").dropFirst().joined(separator: " · ") : tool
+            return "Claude wants to use \(name.replacingOccurrences(of: "_", with: " "))"
+        }
+    }
+
+    /// The label of the app's allow button.
+    var allowLabel: String { isComputerAccess ? "Allow for this session" : "Allow" }
 }

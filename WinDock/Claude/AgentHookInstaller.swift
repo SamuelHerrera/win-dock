@@ -49,6 +49,8 @@ enum AgentHookInstaller {
        ntype: (.notification_type | s),
        message: ((.message | s)[0:300]),
        tool: (.tool_name | s),
+       about: (((try (.tool_input.reason // .tool_input.description // .tool_input.command // .tool_input.url // .tool_input.file_path) catch null) | s)[0:300]),
+       apps: ((try ([.tool_input.apps[]? | if type == "object" then (.displayName // .name // .bundleId) else . end] | map(s) | join(", ")) catch "") | s),
        question: (((try (.tool_input.questions[0].question // .tool_input.question // .tool_input.plan) catch null) | s)[0:300]),
        last: ((.last_assistant_message // ."last-assistant-message") | s | .[0:300]),
        asks: ((.last_assistant_message // ."last-assistant-message") | s | test("\\?[\\s*_`)\\]\"»]*$")),
@@ -74,6 +76,15 @@ enum AgentHookInstaller {
 
     private static func fileMentionsMarker(_ url: URL) -> Bool {
         (try? String(contentsOf: url, encoding: .utf8))?.contains(marker) ?? false
+    }
+
+    /// Rewrites an installed script that is older than this build's (the hooks in settings stay as they are).
+    static func refreshScriptIfInstalled() {
+        guard FileManager.default.isExecutableFile(atPath: scriptURL.path),
+              (try? String(contentsOf: scriptURL, encoding: .utf8)) != script else { return }
+        try? script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        AppLogger.shared.info("Agent hook script updated")
     }
 
     /// Writes the script and adds the hooks to Claude Code (and Codex, if installed). Safe to run again.
