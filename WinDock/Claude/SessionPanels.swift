@@ -267,19 +267,27 @@ enum SessionReply {
         return .elsewhere
     }
 
+    /// The reply with the attached files' paths added, for where files can't be pasted as attachments.
+    static func withPaths(_ text: String, _ files: [URL]) -> String {
+        guard !files.isEmpty else { return text }
+        let list = "Attached files:\n" + files.map { "- " + $0.path }.joined(separator: "\n")
+        return text.isEmpty ? list : text + "\n\n" + list
+    }
+
     /// What to show in the panel after sending.
-    static func send(_ text: String, to session: AgentSession, option: Bool = false) async -> String {
+    static func send(_ text: String, to session: AgentSession, option: Bool = false, files: [URL] = []) async -> String {
         switch route(session) {
         case .headless:
-            AgentTaskRunner.run(prompt: text, in: URL(fileURLWithPath: session.cwd), resume: session.sessionID)
+            AgentTaskRunner.run(prompt: withPaths(text, files), in: URL(fileURLWithPath: session.cwd),
+                                resume: session.sessionID)
             return "Sent"
         case .elsewhere:
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            NSPasteboard.general.setString(withPaths(text, files), forType: .string)
             ClaudeCLI.open(session)
             return "Copied: paste it in \(session.hostName)"
         case .claudeApp:
-            return await sendInClaude(text, to: session, option: option)
+            return await sendInClaude(text, to: session, option: option, files: files)
         }
     }
 
@@ -309,10 +317,15 @@ enum SessionReply {
     /// until its pane really shows that session (its heading is the session's title), then press the answer
     /// button with these words, or put the text in the Prompt box and send it. Nothing is typed into Claude
     /// before the right session is on screen; if it never shows up, the text goes to the clipboard instead.
-    private static func sendInClaude(_ text: String, to session: AgentSession, option: Bool) async -> String {
+    /// Images are pasted into Claude's prompt as images (they become attachments there); other files go in as
+    /// their paths at the end of the text.
+    private static func sendInClaude(_ text: String, to session: AgentSession, option: Bool,
+                                     files: [URL] = []) async -> String {
+        let images = files.filter(ChatAttachments.isImage)
+        let text = withPaths(text, files.filter { !ChatAttachments.isImage($0) })
         func onClipboard(_ note: String) -> String {
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            NSPasteboard.general.setString(withPaths(text, images), forType: .string)
             return note
         }
         guard let pid = NSRunningApplication.runningApplications(withBundleIdentifier: claudeBundleID).first?.processIdentifier
@@ -341,10 +354,19 @@ enum SessionReply {
             return onClipboard("Claude isn't in front; your reply is on the clipboard")
         }
         let saved = NSPasteboard.general.string(forType: .string)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        postKey(9, command: true)          // ⌘V
-        try? await Task.sleep(for: .milliseconds(300))
+        for image in images {
+            guard let data = try? Data(contentsOf: image), let picture = NSImage(data: data) else { continue }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.writeObjects([picture])
+            postKey(9, command: true)      // ⌘V: Claude attaches the image
+            try? await Task.sleep(for: .milliseconds(600))
+        }
+        if !text.isEmpty {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            postKey(9, command: true)      // ⌘V
+            try? await Task.sleep(for: .milliseconds(300))
+        }
         postKey(36, command: false)        // Return
         try? await Task.sleep(for: .milliseconds(500))
         NSPasteboard.general.clearContents()
@@ -377,7 +399,8 @@ struct SessionPanelView: View {
     @ObservedObject private var service = AgentStatusService.shared
     @ObservedObject private var backgroundTasks = BackgroundTaskTracker.shared
     @StateObject private var transcript = SessionTranscriptModel()
-    @State private var draft = ""
+    @ObservedObject private var drafts = ReplyDrafts.shared
+    @State private var window = WindowHolder()
     @State private var sending = false
     @State private var sendNote: String?
 
@@ -399,6 +422,8 @@ struct SessionPanelView: View {
             }
         }
         .frame(width: SessionPanelManager.size.width, height: SessionPanelManager.size.height)
+        .background(WindowReader(holder: window))
+        .attachmentDropAndPaste(window: window) { drafts.attach($0, to: sessionID) }
         .onAppear { if let s = service.sessions[sessionID] { transcript.reload(s) } }
         .onChange(of: service.sessions[sessionID]?.updatedAt) { _, _ in
             if let s = service.sessions[sessionID] { transcript.reload(s) }
@@ -581,8 +606,10 @@ struct SessionPanelView: View {
                     }
                 }
             }
+            VStack(alignment: .leading, spacing: 6) {
+            AttachmentStrip(urls: drafts.files(sessionID)) { drafts.remove($0, from: sessionID) }
             HStack(alignment: .center, spacing: 8) {
-                TextField("", text: $draft, prompt: Text(placeholder(route, session)), axis: .vertical)
+                TextField("", text: draftText, prompt: Text(placeholder(route, session)), axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5))
                     .lineLimit(1...5)
@@ -595,11 +622,11 @@ struct SessionPanelView: View {
                         Image(systemName: "arrow.up.circle.fill").font(.system(size: 20))
                     }
                     .buttonStyle(.plain)
-                    .foregroundStyle(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                     ? Color.secondary : Color(red: 0.85, green: 0.47, blue: 0.34))
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .foregroundStyle(canSend ? Color(red: 0.85, green: 0.47, blue: 0.34) : Color.secondary)
+                    .disabled(!canSend)
                     .help(routeHelp(route, session))
                 }
+            }
             }
             .padding(.leading, 12)
             .padding(.trailing, 7)
@@ -632,14 +659,24 @@ struct SessionPanelView: View {
         }
     }
 
+    /// The reply box's text lives in ReplyDrafts, so it survives the panel closing.
+    private var draftText: Binding<String> {
+        Binding(get: { drafts.text(sessionID) }, set: { drafts.setText($0, for: sessionID) })
+    }
+
+    private var canSend: Bool {
+        !drafts.text(sessionID).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !drafts.files(sessionID).isEmpty
+    }
+
     private func send(_ session: AgentSession, text answer: String? = nil) {
-        let text = (answer ?? draft).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, !sending else { return }
+        let text = (answer ?? drafts.text(sessionID)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let files = answer == nil ? drafts.files(sessionID) : []
+        guard !text.isEmpty || !files.isEmpty, !sending else { return }
         sending = true
         sendNote = nil
         Task { @MainActor in
-            let note = await SessionReply.send(text, to: session, option: answer != nil)
-            if answer == nil { draft = "" }
+            let note = await SessionReply.send(text, to: session, option: answer != nil, files: files)
+            if answer == nil { drafts.clear(sessionID) }
             sending = false
             withAnimation { sendNote = note }
             try? await Task.sleep(for: .seconds(4))

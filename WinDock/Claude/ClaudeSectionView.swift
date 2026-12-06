@@ -29,6 +29,32 @@ struct ClaudeSectionView: View {
     }
 }
 
+/// Ask + sessions: dragging files over a session chip opens its panel, so they can be dropped into its reply
+/// box; dropping on the chip itself attaches them too.
+struct ChipFileDrop: ViewModifier {
+    let session: AgentSession
+    let enabled: Bool
+    @State private var targeted = false
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.accentColor, lineWidth: targeted ? 1.5 : 0))
+                .onDrop(of: ChatAttachments.dropTypes, isTargeted: $targeted) { providers in
+                    let id = session.id
+                    ChatAttachments.load(providers) { ReplyDrafts.shared.attach($0, to: id) }
+                    SessionPanelManager.shared.show(session)
+                    return true
+                }
+                .onChange(of: targeted) { _, now in
+                    if now, !SessionPanelManager.shared.isOpen(session.id) { SessionPanelManager.shared.show(session) }
+                }
+        } else {
+            content
+        }
+    }
+}
+
 // MARK: - A · Ask panel
 
 struct AskButton: View {
@@ -241,6 +267,7 @@ struct AgentChipsView: View {
                 }
                 AgentChip(session: session, opensPanel: opensPanels,
                           textWidth: chips.count > 4 ? 104 : 150)
+                    .modifier(ChipFileDrop(session: session, enabled: opensPanels))
             }
             if chips.count > limit {
                 Button { showOverflow.toggle() } label: {

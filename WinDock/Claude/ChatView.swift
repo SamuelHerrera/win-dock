@@ -14,9 +14,7 @@ struct ChatView: View {
     var onClose: (() -> Void)? = nil
 
     @FocusState private var inputFocused: Bool
-    @State private var dropTargeted = false
     @State private var window = WindowHolder()
-    @State private var pasteMonitor: Any?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -27,24 +25,9 @@ struct ChatView: View {
             input
         }
         .background(WindowReader(holder: window))
-        .overlay {
-            if dropTargeted {
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
-                    .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.08)))
-                    .overlay(Label("Drop to attach", systemImage: "paperclip")
-                        .font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.accentColor))
-                    .padding(4)
-                    .allowsHitTesting(false)
-            }
-        }
-        .onDrop(of: ChatAttachments.dropTypes, isTargeted: $dropTargeted) { providers in
-            ChatAttachments.load(providers) { chat.attach($0) }
-            return true
-        }
+        .attachmentDropAndPaste(window: window) { chat.attach($0) }
         .onAppear {
             inputFocused = true
-            installPasteMonitor()
             // Focusing selects the whole field; put the caret after a kept draft so typing continues it.
             let holder = window
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
@@ -52,27 +35,7 @@ struct ChatView: View {
                 editor.setSelectedRange(NSRange(location: (editor.string as NSString).length, length: 0))
             }
         }
-        .onDisappear {
-            if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
-            pasteMonitor = nil
-        }
         .onExitCommand { (onMinimize ?? onClose)?() }
-    }
-
-    /// ⌘V with an image or copied files on the clipboard attaches them; plain text pastes as usual.
-    private func installPasteMonitor() {
-        guard pasteMonitor == nil else { return }
-        let holder = window
-        let chat = chat
-        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
-            guard event.window != nil, event.window === holder.window,
-                  event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-                  event.charactersIgnoringModifiers?.lowercased() == "v" else { return event }
-            let files = ChatAttachments.fromPasteboard(.general)
-            guard !files.isEmpty else { return event }
-            chat.attach(files)
-            return nil
-        }
     }
 
     private var header: some View {
@@ -115,15 +78,7 @@ struct ChatView: View {
 
     private var input: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if !chat.attachments.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(chat.attachments, id: \.self) { url in
-                            AttachmentChip(url: url) { chat.attachments.removeAll { $0 == url } }
-                        }
-                    }
-                }
-            }
+            AttachmentStrip(urls: chat.attachments) { url in chat.attachments.removeAll { $0 == url } }
             inputRow
         }
         .padding(8)
@@ -162,6 +117,10 @@ struct ChatView: View {
 enum ChatAttachments {
     static let dropTypes: [UTType] = [.fileURL, .image]
 
+    static func isImage(_ url: URL) -> Bool {
+        UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true
+    }
+
     /// Copied files (Finder) first, else image data (a screenshot) saved as a PNG; nothing for plain text.
     @MainActor
     static func fromPasteboard(_ pasteboard: NSPasteboard) -> [URL] {
@@ -188,6 +147,76 @@ enum ChatAttachments {
                 provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
                     guard let data, let url = ChatSession.saveImage(data) else { return }
                     DispatchQueue.main.async { MainActor.assumeIsolated { attach([url]) } }
+                }
+            }
+        }
+    }
+}
+
+/// Dropping files or images anywhere on the view, and ⌘V of an image or copied files in its window, attach them.
+struct AttachmentDropAndPaste: ViewModifier {
+    let window: WindowHolder
+    let attach: @MainActor ([URL]) -> Void
+    @State private var dropTargeted = false
+    @State private var pasteMonitor: Any?
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if dropTargeted {
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.accentColor.opacity(0.08)))
+                        .overlay(Label("Drop to attach", systemImage: "paperclip")
+                            .font(.system(size: 13, weight: .semibold)).foregroundStyle(Color.accentColor))
+                        .padding(4)
+                        .allowsHitTesting(false)
+                }
+            }
+            .onDrop(of: ChatAttachments.dropTypes, isTargeted: $dropTargeted) { providers in
+                ChatAttachments.load(providers, into: attach)
+                return true
+            }
+            .onAppear(perform: install)
+            .onDisappear {
+                if let pasteMonitor { NSEvent.removeMonitor(pasteMonitor) }
+                pasteMonitor = nil
+            }
+    }
+
+    /// Plain text still pastes as usual; only images and copied files are taken.
+    private func install() {
+        guard pasteMonitor == nil else { return }
+        let holder = window
+        let attach = attach
+        pasteMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.window != nil, event.window === holder.window,
+                  event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                  event.charactersIgnoringModifiers?.lowercased() == "v" else { return event }
+            let files = ChatAttachments.fromPasteboard(.general)
+            guard !files.isEmpty else { return event }
+            attach(files)
+            return nil
+        }
+    }
+}
+
+extension View {
+    func attachmentDropAndPaste(window: WindowHolder, attach: @escaping @MainActor ([URL]) -> Void) -> some View {
+        modifier(AttachmentDropAndPaste(window: window, attach: attach))
+    }
+}
+
+/// A row of attachment chips (nothing when empty).
+struct AttachmentStrip: View {
+    let urls: [URL]
+    let onRemove: (URL) -> Void
+
+    var body: some View {
+        if !urls.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(urls, id: \.self) { url in AttachmentChip(url: url) { onRemove(url) } }
                 }
             }
         }
