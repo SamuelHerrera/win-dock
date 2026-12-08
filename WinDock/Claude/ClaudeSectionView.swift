@@ -362,13 +362,16 @@ struct SubSessionsButton: View {
 
     var body: some View {
         Button { showList.toggle() } label: {
-            HStack(spacing: 2) {
-                Image(systemName: "chevron.up").font(.system(size: 8, weight: .bold))
+            VStack(spacing: 0) {
+                if urgent == .working {
+                    AgentStatusIcon(state: .working, size: 6)
+                } else {
+                    Image(systemName: "chevron.up").font(.system(size: 8, weight: .bold))
+                }
                 Text("\(children.count)").font(.system(size: 11, weight: .semibold))
-                if urgent == .working { AgentStatusIcon(state: .working, size: 6) }
             }
             .foregroundStyle(urgent == .needsYou ? Color.orange : Color.secondary)
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 5)
             .frame(height: AgentChip.height(dockSize))
             .background(UnevenRoundedRectangle(bottomTrailingRadius: 6, topTrailingRadius: 6)
                 .fill(Color.primary.opacity(showList ? 0.1 : 0)))
