@@ -34,6 +34,8 @@ struct AgentSession: Identifiable, Equatable {
     var transcriptPath: String = ""
     /// Set for a Claude desktop app session: it stays on the taskbar until it's archived in the app.
     var desktopLocalID: String?
+    /// The Claude app chat that started this session as a side session (its local id).
+    var parentLocalID: String?
     var environment: SessionEnvironment?
     /// The process ended (SessionEnd, or it's gone): a terminal or Codex session then fades like a finished task.
     var ended = false
@@ -526,7 +528,7 @@ final class AgentStatusService: ObservableObject {
                              state: s.state, detail: s.detail, title: record.title, lastPrompt: s.lastPrompt,
                              summary: record.summary, answerActions: record.answerActions,
                              transcriptPath: record.transcriptPath.isEmpty ? s.transcriptPath : record.transcriptPath,
-                             desktopLocalID: record.localID,
+                             desktopLocalID: record.localID, parentLocalID: record.parentLocalID,
                              environment: record.environment.flatMap { $0.name.isEmpty ? nil : $0 },
                              ended: false, endedAt: nil,
                              hasActivity: true, firstActivity: record.createdAt,

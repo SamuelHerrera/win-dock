@@ -258,27 +258,33 @@ struct AgentChipsView: View {
 
     var body: some View {
         let chips = service.chips
+        let groups = Self.groups(chips)
         HStack(spacing: 4) {
-            let shown = Self.shown(chips, limit: limit)
-            ForEach(Array(shown.enumerated()), id: \.element.id) { index, session in
+            let shown = Self.shown(groups, limit: limit)
+            ForEach(Array(shown.enumerated()), id: \.element.id) { index, group in
                 // Sessions outside an environment (Claude's Recents, terminals, Codex) come after a divider.
-                if index > 0, shown[index - 1].environment != nil, session.environment == nil {
+                if index > 0, shown[index - 1].lead.environment != nil, group.lead.environment == nil {
                     Rectangle().fill(Color.primary.opacity(0.18)).frame(width: 1, height: 18).padding(.horizontal, 2)
                 }
-                AgentChip(session: session, opensPanel: opensPanels,
-                          textWidth: chips.count > 4 ? 104 : 150)
-                    .modifier(ChipFileDrop(session: session, enabled: opensPanels))
+                HStack(spacing: 1) {
+                    AgentChip(session: group.lead, opensPanel: opensPanels,
+                              textWidth: groups.count > 4 ? 104 : 150)
+                        .modifier(ChipFileDrop(session: group.lead, enabled: opensPanels))
+                    if !group.children.isEmpty {
+                        SubSessionsButton(parent: group.lead, children: group.children, opensPanels: opensPanels)
+                    }
+                }
             }
-            if chips.count > limit {
+            if groups.count > limit {
                 Button { showOverflow.toggle() } label: {
-                    Text("+\(chips.count - limit)")
+                    Text("+\(groups.count - limit)")
                         .font(.system(size: 11, weight: .semibold))
                         .padding(.horizontal, 8)
                         .frame(height: AgentChip.height(dockSize))
                         .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(0.08)))
                 }
                 .buttonStyle(.plain)
-                .help("\(chips.count - limit) more session\(chips.count - limit == 1 ? "" : "s")")
+                .help("\(groups.count - limit) more session\(groups.count - limit == 1 ? "" : "s")")
                 .popover(isPresented: $showOverflow, arrowEdge: .top) { InboxListView() }
             }
         }
@@ -289,15 +295,108 @@ struct AgentChipsView: View {
     }
 }
 
+/// A chat and the side sessions it started (the Claude app's sidebar nests them under it).
+struct ChipGroup: Identifiable {
+    let lead: AgentSession
+    var children: [AgentSession] = []
+    var id: String { lead.id }
+    var members: [AgentSession] { [lead] + children }
+    /// The most urgent state in the group, and how recently it got there.
+    var state: AgentState { members.map(\.state).min() ?? lead.state }
+    var stateSince: Date { members.filter { $0.state == state }.map(\.stateSince).max() ?? lead.stateSince }
+}
+
 extension AgentChipsView {
-    /// With more sessions than room, keep the ones that matter (waiting, then working, then the newest done),
-    /// still drawn in their stable order so chips don't jump around.
-    static func shown(_ chips: [AgentSession], limit: Int) -> [AgentSession] {
-        guard chips.count > limit else { return chips }
-        let keep = Set(chips.sorted {
+    /// Side sessions go under the chat at the top of their chain; one whose parent is archived (or hidden)
+    /// keeps its own chip, as the sidebar does.
+    static func groups(_ chips: [AgentSession]) -> [ChipGroup] {
+        var byLocal: [String: AgentSession] = [:]
+        for chip in chips { if let local = chip.desktopLocalID { byLocal[local] = chip } }
+        func root(_ s: AgentSession) -> AgentSession {
+            var current = s
+            var seen: Set<String> = [s.id]
+            while let parent = current.parentLocalID.flatMap({ byLocal[$0] }), seen.insert(parent.id).inserted {
+                current = parent
+            }
+            return current
+        }
+        var groups: [ChipGroup] = []
+        var index: [String: Int] = [:]
+        let roots = chips.map { root($0) }
+        for (chip, top) in zip(chips, roots) where top.id == chip.id {
+            index[chip.id] = groups.count
+            groups.append(ChipGroup(lead: chip))
+        }
+        for (chip, top) in zip(chips, roots) where top.id != chip.id {
+            if let i = index[top.id] { groups[i].children.append(chip) }
+        }
+        return groups
+    }
+
+    /// With more chats than room, keep the ones that matter (waiting, then working, then the newest done; a
+    /// chat counts as its most urgent side session), still drawn in their stable order so chips don't jump.
+    static func shown(_ groups: [ChipGroup], limit: Int) -> [ChipGroup] {
+        guard groups.count > limit else { return groups }
+        let keep = Set(groups.sorted {
             $0.state != $1.state ? $0.state < $1.state : $0.stateSince > $1.stateSince
         }.prefix(limit).map(\.id))
-        return chips.filter { keep.contains($0.id) }
+        return groups.filter { keep.contains($0.id) }
+    }
+}
+
+/// Next to a chat's chip: how many side sessions it started, with the most urgent one's status. A click lists
+/// them as chips (the same clicks work there); dragging files over it opens the list too.
+struct SubSessionsButton: View {
+    let parent: AgentSession
+    let children: [AgentSession]
+    let opensPanels: Bool
+    @AppStorage("dockSize") private var dockSize: DockSize = .medium
+    @State private var showList = false
+    @State private var dropTargeted = false
+
+    private var urgent: AgentState { children.map(\.state).min() ?? .idle }
+
+    private var help: String {
+        let waiting = children.filter { $0.state == .needsYou }.count
+        let working = children.filter { $0.state == .working }.count
+        var parts = ["\(children.count) side session\(children.count == 1 ? "" : "s") of \(parent.title.isEmpty ? parent.project : parent.title)"]
+        if waiting > 0 { parts.append("\(waiting) waiting for you") }
+        if working > 0 { parts.append("\(working) working") }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        Button { showList.toggle() } label: {
+            VStack(spacing: 1) {
+                Text("\(children.count)").font(.system(size: 11, weight: .semibold))
+                if urgent == .needsYou || urgent == .working {
+                    AgentStatusIcon(state: urgent, size: 6)
+                } else {
+                    Image(systemName: "chevron.up").font(.system(size: 7, weight: .bold)).foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 20, height: AgentChip.height(dockSize))
+            .background(RoundedRectangle(cornerRadius: 6).fill(
+                urgent == .needsYou ? Color.orange.opacity(0.16) : Color.primary.opacity(showList ? 0.14 : 0.07)))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(
+                urgent == .needsYou ? Color.orange.opacity(0.8) : Color.clear, lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+        .accessibilityLabel(help)
+        .onDrop(of: ChatAttachments.dropTypes, isTargeted: $dropTargeted) { _ in false }
+        .onChange(of: dropTargeted) { _, now in if now { showList = true } }
+        .popover(isPresented: $showList, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(children) { child in
+                    AgentChip(session: child, opensPanel: opensPanels, textWidth: 260)
+                        .modifier(ChipFileDrop(session: child, enabled: opensPanels))
+                }
+            }
+            .padding(8)
+            .focusEffectDisabled()
+        }
     }
 }
 

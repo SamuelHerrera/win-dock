@@ -72,7 +72,9 @@ struct DesktopSessionRecord: Equatable {
     let lastActivityAt: Date
     let transcriptPath: String
     /// nil: not in an environment (the sidebar lists it under Recents).
-    let environment: SessionEnvironment?
+    var environment: SessionEnvironment?
+    /// The chat that started this one as a side session (spawnedFrom.sessionId); the sidebar nests it there.
+    var parentLocalID: String? = nil
 }
 
 /// Watches ~/Library/Application Support/Claude/claude-code-sessions. Only files that changed are read again,
@@ -174,11 +176,9 @@ final class DesktopSessionWatcher: @unchecked Sendable {
         }
         let records = known.values.compactMap(\.record).map { record in
             guard let env = record.environment, let current = environments[env.id] else { return record }
-            return DesktopSessionRecord(localID: record.localID, cliSessionID: record.cliSessionID, cwd: record.cwd,
-                                        title: record.title, summary: record.summary,
-                                        answerActions: record.answerActions, createdAt: record.createdAt,
-                                        lastActivityAt: record.lastActivityAt, transcriptPath: record.transcriptPath,
-                                        environment: current)
+            var updated = record
+            updated.environment = current
+            return updated
         }
         onChange(records, tasks.sorted { $0.sortDate > $1.sortDate }, Set(known.values.compactMap(\.archivedCLI)))
     }
@@ -238,7 +238,8 @@ final class DesktopSessionWatcher: @unchecked Sendable {
             // Filled in with the environment's name, icon and colour by the scan.
             environment: (object["envScopeId"] as? String).map {
                 SessionEnvironment(id: $0, name: "", icon: nil, color: nil, order: 0)
-            }
+            },
+            parentLocalID: (object["spawnedFrom"] as? [String: Any])?["sessionId"] as? String
         )
     }
 
