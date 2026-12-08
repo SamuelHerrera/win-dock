@@ -266,14 +266,9 @@ struct AgentChipsView: View {
                 if index > 0, shown[index - 1].lead.environment != nil, group.lead.environment == nil {
                     Rectangle().fill(Color.primary.opacity(0.18)).frame(width: 1, height: 18).padding(.horizontal, 2)
                 }
-                HStack(spacing: 1) {
-                    AgentChip(session: group.lead, opensPanel: opensPanels,
-                              textWidth: groups.count > 4 ? 104 : 150)
-                        .modifier(ChipFileDrop(session: group.lead, enabled: opensPanels))
-                    if !group.children.isEmpty {
-                        SubSessionsButton(parent: group.lead, children: group.children, opensPanels: opensPanels)
-                    }
-                }
+                AgentChip(session: group.lead, children: group.children, opensPanel: opensPanels,
+                          textWidth: groups.count > 4 ? 104 : 150)
+                    .modifier(ChipFileDrop(session: group.lead, enabled: opensPanels))
             }
             if groups.count > limit {
                 Button { showOverflow.toggle() } label: {
@@ -367,19 +362,16 @@ struct SubSessionsButton: View {
 
     var body: some View {
         Button { showList.toggle() } label: {
-            VStack(spacing: 1) {
+            HStack(spacing: 2) {
+                Image(systemName: "chevron.up").font(.system(size: 8, weight: .bold))
                 Text("\(children.count)").font(.system(size: 11, weight: .semibold))
-                if urgent == .needsYou || urgent == .working {
-                    AgentStatusIcon(state: urgent, size: 6)
-                } else {
-                    Image(systemName: "chevron.up").font(.system(size: 7, weight: .bold)).foregroundStyle(.secondary)
-                }
+                if urgent == .working { AgentStatusIcon(state: .working, size: 6) }
             }
-            .frame(width: 20, height: AgentChip.height(dockSize))
-            .background(RoundedRectangle(cornerRadius: 6).fill(
-                urgent == .needsYou ? Color.orange.opacity(0.16) : Color.primary.opacity(showList ? 0.14 : 0.07)))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(
-                urgent == .needsYou ? Color.orange.opacity(0.8) : Color.clear, lineWidth: 1))
+            .foregroundStyle(urgent == .needsYou ? Color.orange : Color.secondary)
+            .padding(.horizontal, 7)
+            .frame(height: AgentChip.height(dockSize))
+            .background(UnevenRoundedRectangle(bottomTrailingRadius: 6, topTrailingRadius: 6)
+                .fill(Color.primary.opacity(showList ? 0.1 : 0)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -402,6 +394,8 @@ struct SubSessionsButton: View {
 
 struct AgentChip: View {
     let session: AgentSession
+    /// Side sessions this chat started: shown as a chevron and their count at the chip's end.
+    var children: [AgentSession] = []
     var opensPanel = false
     var textWidth: CGFloat = 150
     @ObservedObject private var service = AgentStatusService.shared
@@ -449,6 +443,19 @@ struct AgentChip: View {
     }
 
     var body: some View {
+        HStack(spacing: 0) {
+            mainButton
+            if !children.isEmpty {
+                Rectangle().fill(Color.primary.opacity(0.18)).frame(width: 1, height: Self.height(dockSize) - 14)
+                SubSessionsButton(parent: session, children: children, opensPanels: opensPanel)
+            }
+        }
+        .background(RoundedRectangle(cornerRadius: 6).fill(background))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(border, lineWidth: 1))
+        .opacity(session.isRecent && session.state == .idle ? 0.75 : 1)
+    }
+
+    private var mainButton: some View {
         Button(action: click) {
             HStack(spacing: 7) {
                 SessionChipIcon(session: session)
@@ -466,9 +473,6 @@ struct AgentChip: View {
             .padding(.leading, 6)
             .padding(.trailing, 8)
             .frame(height: Self.height(dockSize))
-            .background(RoundedRectangle(cornerRadius: 6).fill(background))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(border, lineWidth: 1))
-            .opacity(session.isRecent && session.state == .idle ? 0.75 : 1)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -508,7 +512,9 @@ struct AgentChip: View {
     }
 
     private var border: Color {
-        if session.state == .needsYou { return Color.orange.opacity(0.8) }
+        if session.state == .needsYou || children.contains(where: { $0.state == .needsYou }) {
+            return Color.orange.opacity(0.8)
+        }
         if panelOpen { return Color.primary.opacity(0.35) }
         return Color.clear
     }
