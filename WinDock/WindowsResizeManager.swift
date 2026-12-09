@@ -33,6 +33,12 @@ class WindowsResizeManager: ObservableObject {
     /// Last frame seen per window. A window whose size is unchanged since then was only
     /// moved (the user dragged it), so it is left where the user put it, even over the taskbar.
     private var lastSeenFrames: [CGWindowID: CGRect] = [:]
+    /// Windows whose size changed and that wait to settle before being fitted, with their frame
+    /// before the change.
+    private var pendingFits: [CGWindowID: CGRect] = [:]
+    /// Windows we shrank to clear the taskbar: the frame we gave them and the frame they had
+    /// before the change (e.g. before a maximise), so a second double-click restores it.
+    private var fittedWindows: [CGWindowID: (fitted: CGRect, before: CGRect)] = [:]
     /// Set when the taskbar area changes, so every window is re-checked once regardless of history.
     private var forceNextCheck = true
     private static let maxAdjustmentAttempts = 3
@@ -193,14 +199,16 @@ class WindowsResizeManager: ObservableObject {
         }
     }
 
-    /// Check twice shortly after a click or key press: once when a zoom has usually
-    /// finished, and again in case the app animated the resize.
+    /// Sample a few times after a click or key press: a resized window is fitted once its
+    /// frame is the same on two scans, i.e. once the zoom/resize animation has finished.
     private func scheduleEventCheck() {
         pendingEventCheck?.cancel()
         let work = DispatchWorkItem { [weak self] in
             self?.resizeAndMoveWindowsIfNeeded()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-                self?.resizeAndMoveWindowsIfNeeded()
+            for delay in [0.2, 0.45, 0.9] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.resizeAndMoveWindowsIfNeeded()
+                }
             }
         }
         pendingEventCheck = work
@@ -266,6 +274,8 @@ class WindowsResizeManager: ObservableObject {
         if lastSeenFrames.count > 500 {
             let live = Set(filteredWindows.compactMap { $0.windowInfo[kCGWindowNumber as String] as? CGWindowID })
             lastSeenFrames = lastSeenFrames.filter { live.contains($0.key) }
+            pendingFits = pendingFits.filter { live.contains($0.key) }
+            fittedWindows = fittedWindows.filter { live.contains($0.key) }
         }
 
         // dockAreas come from dockFrame() which uses NSScreen.visibleFrame — AppKit coords
@@ -286,6 +296,24 @@ class WindowsResizeManager: ObservableObject {
         for filteredWindow in filteredWindows {
             let windowFrame = filteredWindow.windowFrame  // CG coords
             let windowID = filteredWindow.windowInfo[kCGWindowNumber as String] as? CGWindowID ?? 0
+            let previous = previousFrames[windowID]
+
+            // Only windows whose size changed (maximised, zoomed, resized, tiled, new) are fitted;
+            // a window that was only moved stays where the user put it, even over the taskbar.
+            // Wait until the change settles (same frame on two scans): acting in the middle of a
+            // zoom animation loses to the animation, and the AX window can't be matched yet.
+            if let previous, !Self.sameSize(previous, windowFrame) || pendingFits[windowID] != nil {
+                if pendingFits[windowID] == nil { pendingFits[windowID] = previous }
+                if previous != windowFrame && !force { continue }
+            } else if previous == nil {
+                // New window: check it on the next scan, once it has settled (null = no earlier frame).
+                pendingFits[windowID] = .null
+                if !force { continue }
+            } else if !force {
+                continue
+            }
+            let frameBeforeChange = pendingFits.removeValue(forKey: windowID).flatMap { $0.isNull ? nil : $0 }
+
             if let rejected = rejectedAdjustments[windowID], rejected.frame == windowFrame,
                rejected.attempts >= Self.maxAdjustmentAttempts {
                 continue
@@ -304,17 +332,7 @@ class WindowsResizeManager: ObservableObject {
                 }
                 // Partly below the screen's bottom edge: the user dragged it there on purpose.
                 if windowFrame.maxY > screenFrameCG.maxY + 1 { continue }
-                // Same size as last time: only moved by the user, not maximised/resized/tiled.
-                if !force, let previous = previousFrames[windowID],
-                   abs(previous.width - windowFrame.width) < 1,
-                   abs(previous.height - windowFrame.height) < 1 {
-                    continue
-                }
                 guard let app = Self.adjustableApp(pid: filteredWindow.pid) else { continue }
-
-                var newFrame = windowFrame
-                let margin: CGFloat = 4
-                var resized = false
 
                 // Boundaries in CG coords derived from visibleFrame (which excludes menu bar
                 // and macOS Dock). Windows cannot be placed above the menu bar — macOS silently
@@ -322,46 +340,37 @@ class WindowsResizeManager: ObservableObject {
                 let menuBarCGBottom = mainScreenHeight - screen.visibleFrame.maxY
                 let bottomBoundaryCG = mainScreenHeight - screen.visibleFrame.minY
 
-                if dockPosition == .bottom || dockPosition == .top {
-                    // No margin: a window touching the taskbar edge doesn't intersect it, and a
-                    // margin here showed up as a gap under the menu bar on maximised windows.
-                    let availableHeight: CGFloat = dockPosition == .bottom
-                        ? dockAreaCG.minY - menuBarCGBottom
-                        : bottomBoundaryCG - dockAreaCG.maxY
-                    if newFrame.height > availableHeight {
-                        newFrame.size.height = max(1, availableHeight)
-                        resized = true
-                    }
-                } else {
-                    let availableWidth = screenFrameCG.width - dockAreaCG.width - margin
-                    if newFrame.width > availableWidth {
-                        newFrame.size.width = max(1, availableWidth)
-                        resized = true
-                    }
-                }
+                var (newFrame, resized) = fit(windowFrame, dockAreaCG: dockAreaCG,
+                                              screenFrameCG: screenFrameCG,
+                                              menuBarCGBottom: menuBarCGBottom,
+                                              bottomBoundaryCG: bottomBoundaryCG)
 
-                // Position window to clear the dock. For .bottom, clamp to menu bar so macOS
-                // doesn't reject the position and snap the window back (causing an infinite loop).
-                switch dockPosition {
-                case .bottom:
-                    // Keep the top edge where it is (a maximised window stays under the menu bar);
-                    // move up only as far as needed to clear the taskbar.
-                    newFrame.origin.y = max(menuBarCGBottom, min(windowFrame.minY, dockAreaCG.minY - newFrame.height))
-                case .top:
-                    newFrame.origin.y = dockAreaCG.maxY
-                case .left:
-                    newFrame.origin.x = dockAreaCG.maxX + margin
-                case .right:
-                    newFrame.origin.x = dockAreaCG.minX - newFrame.width
+                // A double-click / green button on a window we had already fitted: macOS no longer
+                // sees it as zoomed (we shrank it), so it zooms it again and the fit would put it
+                // right back. Treat that as "restore" and return it to its size before the fit.
+                var restoring = false
+                if let record = fittedWindows[windowID], let frameBeforeChange,
+                   Self.approxEqual(frameBeforeChange, record.fitted),
+                   Self.approxEqual(newFrame, record.fitted) {
+                    let restored = fit(record.before, dockAreaCG: dockAreaCG,
+                                       screenFrameCG: screenFrameCG,
+                                       menuBarCGBottom: menuBarCGBottom,
+                                       bottomBoundaryCG: bottomBoundaryCG).frame
+                    if !Self.approxEqual(restored, record.fitted) {
+                        newFrame = restored
+                        resized = true
+                        restoring = true
+                    }
+                    fittedWindows.removeValue(forKey: windowID)
                 }
 
                 guard newFrame != windowFrame else { continue }
                 let previousAttempts = rejectedAdjustments[windowID].flatMap { $0.frame == windowFrame ? $0.attempts : nil } ?? 0
                 rejectedAdjustments[windowID] = (windowFrame, previousAttempts + 1)
 
-                AppLogger.shared.info("Adjusting window for \(app.localizedName ?? "Unknown") from \(windowFrame) to \(newFrame). Resized: \(resized)")
+                AppLogger.shared.info("\(restoring ? "Restoring" : "Adjusting") window for \(app.localizedName ?? "Unknown") from \(windowFrame) to \(newFrame). Resized: \(resized)")
 
-                guard let axWindow = findAXWindow(for: app.processIdentifier, matchingCGFrame: windowFrame) else {
+                guard let axWindow = findAXWindow(for: app.processIdentifier, windowID: windowID, matchingCGFrame: windowFrame) else {
                     AppLogger.shared.error("Could not find matching AX window for \(app.localizedName ?? "Unknown")")
                     continue
                 }
@@ -369,15 +378,17 @@ class WindowsResizeManager: ObservableObject {
                 if resized {
                     if let sizeValue = AXValue.from(value: newFrame.size, type: .cgSize),
                        AXUIElementSetAttributeValue(axWindow, kAXSizeAttribute as CFString, sizeValue) == .success {
-                        AppLogger.shared.info("Successfully resized window for \(app.localizedName ?? "Unknown")")
                         // Apps may round the size (e.g. terminals to whole rows): place by the real one.
                         var sizeRef: CFTypeRef?
                         if AXUIElementCopyAttributeValue(axWindow, kAXSizeAttribute as CFString, &sizeRef) == .success,
                            let sizeRef {
                             var actual = CGSize.zero
                             AXValueGetValue(sizeRef as! AXValue, .cgSize, &actual)
-                            if actual.height > 0, dockPosition == .bottom {
-                                newFrame.origin.y = max(menuBarCGBottom, min(windowFrame.minY, dockAreaCG.minY - actual.height))
+                            if actual.height > 0 {
+                                newFrame.size = actual
+                                if !restoring, dockPosition == .bottom {
+                                    newFrame.origin.y = max(menuBarCGBottom, min(windowFrame.minY, dockAreaCG.minY - actual.height))
+                                }
                             }
                         }
                     } else {
@@ -390,8 +401,67 @@ class WindowsResizeManager: ObservableObject {
                 } else {
                     AppLogger.shared.error("Failed to move window for \(app.localizedName ?? "Unknown")")
                 }
+
+                // Our own move is not a user change: don't let the next scan treat it as one.
+                lastSeenFrames[windowID] = newFrame
+                if !restoring, resized, let frameBeforeChange,
+                   !Self.approxEqual(frameBeforeChange, newFrame) {
+                    fittedWindows[windowID] = (fitted: newFrame, before: frameBeforeChange)
+                }
             }
         }
+    }
+
+    /// The frame that clears the taskbar: shrunk only as much as needed, moved only as far as needed.
+    private func fit(_ windowFrame: CGRect, dockAreaCG: CGRect, screenFrameCG: CGRect,
+                     menuBarCGBottom: CGFloat, bottomBoundaryCG: CGFloat) -> (frame: CGRect, resized: Bool) {
+        var newFrame = windowFrame
+        var resized = false
+        let margin: CGFloat = 4
+        guard windowFrame.intersects(dockAreaCG) else { return (newFrame, false) }
+
+        if dockPosition == .bottom || dockPosition == .top {
+            // No margin: a window touching the taskbar edge doesn't intersect it, and a
+            // margin here showed up as a gap under the menu bar on maximised windows.
+            let availableHeight: CGFloat = dockPosition == .bottom
+                ? dockAreaCG.minY - menuBarCGBottom
+                : bottomBoundaryCG - dockAreaCG.maxY
+            if newFrame.height > availableHeight {
+                newFrame.size.height = max(1, availableHeight)
+                resized = true
+            }
+        } else {
+            let availableWidth = screenFrameCG.width - dockAreaCG.width - margin
+            if newFrame.width > availableWidth {
+                newFrame.size.width = max(1, availableWidth)
+                resized = true
+            }
+        }
+
+        // Position window to clear the dock. For .bottom, clamp to menu bar so macOS
+        // doesn't reject the position and snap the window back (causing an infinite loop).
+        switch dockPosition {
+        case .bottom:
+            // Keep the top edge where it is (a maximised window stays under the menu bar);
+            // move up only as far as needed to clear the taskbar.
+            newFrame.origin.y = max(menuBarCGBottom, min(windowFrame.minY, dockAreaCG.minY - newFrame.height))
+        case .top:
+            newFrame.origin.y = dockAreaCG.maxY
+        case .left:
+            newFrame.origin.x = dockAreaCG.maxX + margin
+        case .right:
+            newFrame.origin.x = dockAreaCG.minX - newFrame.width
+        }
+        return (newFrame, resized)
+    }
+
+    private static func sameSize(_ a: CGRect, _ b: CGRect) -> Bool {
+        abs(a.width - b.width) < 1 && abs(a.height - b.height) < 1
+    }
+
+    private static func approxEqual(_ a: CGRect, _ b: CGRect) -> Bool {
+        abs(a.minX - b.minX) < 3 && abs(a.minY - b.minY) < 3 &&
+            abs(a.width - b.width) < 3 && abs(a.height - b.height) < 3
     }
 
     /// NSRunningApplication lookup is an IPC round-trip, so it runs only for windows touching a dock area.
@@ -426,8 +496,19 @@ class WindowsResizeManager: ObservableObject {
     // CGWindowList and AX both use CG coords (top-left origin, Y down), so positions are
     // directly comparable. The focused-window shortcut is tried first for speed; if that
     // misses, all app windows are enumerated and matched by origin with a small tolerance.
-    private func findAXWindow(for pid: pid_t, matchingCGFrame frame: CGRect) -> AXUIElement? {
+    private func findAXWindow(for pid: pid_t, windowID: CGWindowID, matchingCGFrame frame: CGRect) -> AXUIElement? {
         let axApp = AXUIElementCreateApplication(pid)
+
+        // Exact match by window number first (private API, also used by AppManager).
+        var windowsByID: CFTypeRef?
+        if windowID != 0,
+           AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &windowsByID) == .success,
+           let axWindows = windowsByID as? [AXUIElement] {
+            for axWindow in axWindows {
+                var wid: CGWindowID = 0
+                if _AXUIElementGetWindow(axWindow, &wid) == .success, wid == windowID { return axWindow }
+            }
+        }
 
         func axOrigin(of axWindow: AXUIElement) -> CGPoint? {
             var posRef: CFTypeRef?
