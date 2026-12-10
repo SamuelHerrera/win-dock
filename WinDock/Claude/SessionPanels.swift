@@ -254,6 +254,8 @@ enum SessionReply {
         case claudeApp
         /// A headless task WinDock started: `claude -p --resume` in its folder (nothing else holds it).
         case headless
+        /// Something else drives it (Relay, Codex, a script): WinDock only shows it.
+        case readOnly
         /// A terminal or the Codex app: WinDock can't tell which tab or thread is the session's.
         case elsewhere
     }
@@ -261,6 +263,7 @@ enum SessionReply {
     static let claudeBundleID = "com.anthropic.claudefordesktop"
 
     static func route(_ session: AgentSession) -> Route {
+        if session.isReadOnly { return .readOnly }
         if session.hostSessionID?.hasPrefix("local_") == true { return .claudeApp }
         if session.agent == .claude,
            session.hostBundleID == nil || session.hostBundleID == Bundle.main.bundleIdentifier { return .headless }
@@ -281,6 +284,8 @@ enum SessionReply {
             AgentTaskRunner.run(prompt: withPaths(text, files), in: URL(fileURLWithPath: session.cwd),
                                 resume: session.sessionID)
             return "Sent"
+        case .readOnly:
+            return "Read-only"
         case .elsewhere:
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(withPaths(text, files), forType: .string)
@@ -411,8 +416,10 @@ struct SessionPanelView: View {
                 status(session)
                 Divider()
                 messages(session)
-                Divider()
-                reply(session)
+                if !session.isReadOnly {
+                    Divider()
+                    reply(session)
+                }
             } else {
                 Spacer()
                 Text("This session has ended.").foregroundStyle(.secondary)
@@ -423,7 +430,9 @@ struct SessionPanelView: View {
         }
         .frame(width: SessionPanelManager.size.width, height: SessionPanelManager.size.height)
         .background(WindowReader(holder: window))
-        .attachmentDropAndPaste(window: window) { drafts.attach($0, to: sessionID) }
+        .attachmentDropAndPaste(window: window) {
+            if service.sessions[sessionID]?.isReadOnly == false { drafts.attach($0, to: sessionID) }
+        }
         .onAppear { if let s = service.sessions[sessionID] { transcript.reload(s) } }
         .onChange(of: service.sessions[sessionID]?.updatedAt) { _, _ in
             if let s = service.sessions[sessionID] { transcript.reload(s) }
@@ -435,7 +444,7 @@ struct SessionPanelView: View {
         HStack(spacing: 8) {
             SessionChipIcon(session: session, size: 24)
             VStack(alignment: .leading, spacing: 1) {
-                Text(session.title.isEmpty ? session.project : session.title)
+                Text(session.subtitle.isEmpty ? session.project : session.subtitle)
                     .font(.system(size: 13, weight: .semibold)).lineLimit(1)
                 Text(session.isRecent ? "Recent · \(session.project)" : session.project)
                     .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
@@ -443,7 +452,9 @@ struct SessionPanelView: View {
             Spacer(minLength: 4)
             // One quiet group of icon buttons, so the title keeps the room.
             HStack(spacing: 0) {
-                panelButton("arrow.up.forward.app", ClaudeCLI.openLabel(session)) { ClaudeCLI.open(session) }
+                if !session.isReadOnly {
+                    panelButton("arrow.up.forward.app", ClaudeCLI.openLabel(session)) { ClaudeCLI.open(session) }
+                }
                 panelButton("folder", "Open folder") { service.openFolder(session) }
                     .disabled(session.cwd.isEmpty)
                 panelButton("eye.slash", "Hide from the taskbar until it does something new (doesn't archive or stop it)") {
@@ -648,13 +659,14 @@ struct SessionPanelView: View {
         switch route {
         case .claudeApp: return "Opens this session in Claude and sends your reply there"
         case .headless: return "Resumes this task with your reply"
+        case .readOnly: return ""
         case .elsewhere: return "Copies your reply and opens \(session.hostName); paste it there"
         }
     }
 
     private func placeholder(_ route: SessionReply.Route, _ session: AgentSession) -> String {
         switch route {
-        case .claudeApp, .headless: return session.state == .needsYou ? "Answer…" : "Reply…"
+        case .claudeApp, .headless, .readOnly: return session.state == .needsYou ? "Answer…" : "Reply…"
         case .elsewhere: return "Reply (copied for \(session.hostName))…"
         }
     }

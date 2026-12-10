@@ -86,6 +86,8 @@ enum ClaudeCLI {
         }
         // Chats are not agent work: the WinDock hook ignores them, so they never show as session chips.
         if chat { env["WINDOCK_CHAT"] = "1" } else { env["WINDOCK_CHAT"] = nil }
+        // The hook tells WinDock's own tasks from other programs' sessions by this.
+        env["__CFBundleIdentifier"] = Bundle.main.bundleIdentifier
         return env
     }
 
@@ -115,6 +117,7 @@ enum ClaudeCLI {
 
     /// The button label for opening a session where it runs.
     static func openLabel(_ session: AgentSession) -> String {
+        if session.isReadOnly { return "Show conversation" }
         if session.hostSessionID?.hasPrefix("local_") == true { return "Open in Claude" }
         switch session.hostBundleID {
         case "com.openai.codex": return "Open in Codex"
@@ -132,6 +135,11 @@ enum ClaudeCLI {
     /// Brings up the place an agent session runs: the exact Claude desktop session, the terminal or Codex app,
     /// or, for a headless task WinDock started, an interactive resume in the terminal.
     static func open(_ session: AgentSession) {
+        // Something else drives it: resuming it here would interfere, so only show it.
+        if session.isReadOnly {
+            Task { @MainActor in SessionPanelManager.shared.show(session) }
+            return
+        }
         if let host = session.hostSessionID, host.hasPrefix("local_"),
            let url = URL(string: "claude://code/continue?session=\(host)") {
             NSWorkspace.shared.open(url)

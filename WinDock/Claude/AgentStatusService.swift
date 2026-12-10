@@ -19,6 +19,10 @@ struct AgentSession: Identifiable, Equatable {
     var hostBundleID: String?
     var hostSessionID: String?
     var pid: Int32?
+    /// Started through the Claude ↔ Codex bridge: the other agent asked for it.
+    var bridged = false
+    /// One of Relay's WhatsApp chats.
+    var relayChat = false
     var state: AgentState = .done
     var detail: String = ""
     /// The session's name (Claude Code's title for it), if it has one yet.
@@ -50,6 +54,7 @@ struct AgentSession: Identifiable, Equatable {
     var isRecent: Bool { desktopLocalID != nil && environment == nil }
 
     var project: String {
+        if let driver { return driver == .relay || cwd.isEmpty ? driver.name : "\(driver.name) · \(URL(fileURLWithPath: cwd).lastPathComponent)" }
         if let environment, !environment.name.isEmpty { return environment.name }
         return cwd.isEmpty ? String(sessionID.prefix(8)) : URL(fileURLWithPath: cwd).lastPathComponent
     }
@@ -61,6 +66,7 @@ struct AgentSession: Identifiable, Equatable {
     }
 
     var hostName: String {
+        if let driver { return driver.name }
         switch hostBundleID {
         case "com.anthropic.claudefordesktop": return "Claude app"
         case "com.openai.codex": return "Codex app"
@@ -78,6 +84,8 @@ struct AgentEvent: Decodable {
     var host: String?
     var hostSession: String?
     var pid: String?
+    /// "1" when the session runs inside the Claude ↔ Codex bridge.
+    var bridge: String?
     var ts: Double?
     var session: String?
     var cwd: String?
@@ -321,8 +329,8 @@ final class AgentStatusService: ObservableObject {
     /// and terminal / Codex / WinDock-task sessions while their process runs, plus a while after it ends.
     var chips: [AgentSession] {
         sessions.values.filter { s in
-            guard isVisible(s), !scheduledRunCLIs.contains(s.sessionID), !archivedCLIs.contains(s.sessionID)
-            else { return false }
+            guard isVisible(s), !s.isReadOnly, !scheduledRunCLIs.contains(s.sessionID),
+                  !archivedCLIs.contains(s.sessionID) else { return false }
             if s.desktopLocalID != nil || pinnedIDs.contains(s.id) { return true }
             guard s.ended else { return true }
             return now.timeIntervalSince(s.endedAt ?? s.stateSince) < Self.doneChipLifetime
@@ -333,9 +341,17 @@ final class AgentStatusService: ObservableObject {
         }
     }
 
+    /// Sessions something else drives (see SessionDriver), from the last day: working ones first, then the newest.
+    var backgroundSessions: [AgentSession] {
+        sessions.values.filter { s in
+            s.isReadOnly && isVisible(s) && !scheduledRunCLIs.contains(s.sessionID) && !archivedCLIs.contains(s.sessionID)
+        }
+        .sorted { a, b in a.state != b.state ? a.state < b.state : a.stateSince > b.stateSince }
+    }
+
     func list(_ state: AgentState) -> [AgentSession] {
         sessions.values.filter { s in
-            guard isVisible(s), s.state == state else { return false }
+            guard isVisible(s), !s.isReadOnly, s.state == state else { return false }
             return state != .done || Calendar.current.isDateInToday(s.stateSince)
         }
         .sorted { $0.stateSince > $1.stateSince }
@@ -450,18 +466,31 @@ final class AgentStatusService: ObservableObject {
                                                  firstActivity: date, updatedAt: date, stateSince: date)
             if s.desktopLocalID == nil {
                 // A Claude app session keeps the app's folder and title; the hook's cwd follows every `cd`.
-                if let cwd = event.cwd, !cwd.isEmpty { s.cwd = cwd }
-                if let host = event.host, !host.isEmpty { s.hostBundleID = host }
+                if AgentSession.isRelayFolder(event.cwd ?? "") { s.relayChat = true }
+                // Relay's chat stays Relay's (its folder names it) even if someone resumes it elsewhere.
+                if let cwd = event.cwd, !cwd.isEmpty, !s.relayChat || AgentSession.isRelayFolder(cwd) { s.cwd = cwd }
+                if let host = event.host, !host.isEmpty {
+                    s.hostBundleID = host
+                } else if let pid = event.pid, !pid.isEmpty, Int32(pid) != s.pid,
+                          s.hostBundleID != Bundle.main.bundleIdentifier {
+                    s.hostBundleID = nil // a new process took the session over, outside any app
+                }
                 if let hostSession = event.hostSession, !hostSession.isEmpty { s.hostSessionID = hostSession }
             }
             if kind != "Stop", s.ended { s.ended = false; s.endedAt = nil }
             if let pid = event.pid.flatMap({ Int32($0) }) { s.pid = pid }
-            if let path = event.transcript, !path.isEmpty { s.transcriptPath = path }
+            if event.bridge == "1" { s.bridged = true }
+            if let path = event.transcript, !path.isEmpty,
+               !s.relayChat || s.transcriptPath.isEmpty || AgentSession.isRelayFolder(event.cwd ?? "") {
+                s.transcriptPath = path
+            }
             if s.desktopLocalID == nil, let title = event.title, !title.isEmpty { s.title = title }
             s.updatedAt = max(s.updatedAt, date)
 
             if kind != "PermissionRequest", kind != "Notification" { s.permission = nil }
-            func set(_ state: AgentState, _ detail: String?) {
+            func set(_ wanted: AgentState, _ detail: String?) {
+                // A question in a session something else drives goes to its driver (Relay asks in WhatsApp).
+                let state = wanted == .needsYou && s.isReadOnly ? (kind == "Stop" ? .done : .working) : wanted
                 if !s.hasActivity {
                     s.hasActivity = true
                     s.firstActivity = date
@@ -505,6 +534,17 @@ final class AgentStatusService: ObservableObject {
         }
         prune()
         scheduleTick()
+        nameRelayChats()
+    }
+
+    private func nameRelayChats() {
+        for s in sessions.values where s.driver == .relay && s.title.isEmpty {
+            let (id, sessionID, cwd) = (s.id, s.sessionID, s.cwd)
+            Task { @MainActor in
+                guard let name = await RelayChatNames.shared.name(sessionID: sessionID, cwd: cwd) else { return }
+                if sessions[id]?.title.isEmpty == true { sessions[id]?.title = name }
+            }
+        }
     }
 
     /// Mirrors the Claude app's sidebar: one chip per session that isn't archived. Hook events (applied by id

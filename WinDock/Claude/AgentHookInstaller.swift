@@ -40,9 +40,10 @@ enum AgentHookInstaller {
     /usr/bin/jq -c \
       --arg agent "${1:-claude}" --arg host "${__CFBundleIdentifier:-}" \
       --arg hostSession "${CLAUDE_CODE_HOST_SESSION_ID:-}" --arg pid "${CLAUDE_PID:-}" \
+      --arg bridge "${CLAUDE_CODEX_BRIDGE:-}" \
       --argjson ts "$(date +%s)" '
       def s: if . == null then "" else tostring end;
-      {agent: $agent, host: $host, hostSession: $hostSession, pid: $pid, ts: $ts,
+      {agent: $agent, host: $host, hostSession: $hostSession, pid: $pid, bridge: $bridge, ts: $ts,
        session: ((.session_id // .thread_id // ."thread-id") | s),
        cwd: (.cwd | s),
        event: ((.hook_event_name // .type) | s),

@@ -13,16 +13,26 @@ struct ClaudeSectionView: View {
         case .hub:
             HStack(spacing: 6) {
                 AgentChipsView(limit: 7, opensPanels: true)
+                BackgroundSessionsButton()
                 ScheduledButton()
                 AskButton()
             }
         case .ask: AskButton()
-        case .sessions: AgentChipsView(limit: 5)
-        case .inbox: InboxButton()
+        case .sessions:
+            HStack(spacing: 6) {
+                AgentChipsView(limit: 5)
+                BackgroundSessionsButton()
+            }
+        case .inbox:
+            HStack(spacing: 6) {
+                InboxButton()
+                BackgroundSessionsButton()
+            }
         case .panels: PanelChatsBar()
         case .command:
             HStack(spacing: 6) {
                 AgentChipsView(limit: 3)
+                BackgroundSessionsButton()
                 CommandFieldButton()
             }
         }
@@ -149,6 +159,7 @@ struct SessionChipIcon: View {
     private var icon: (claude: String?, fallback: String) {
         if let environment = session.environment { return (environment.icon, environment.symbol) }
         if session.isRecent { return ("Clock", "clock") }
+        if let driver = session.driver { return (nil, driver.symbol) }
         switch session.hostBundleID {
         case "com.openai.codex": return (nil, "chevron.left.forwardslash.chevron.right")
         case Bundle.main.bundleIdentifier: return (nil, "bolt")
